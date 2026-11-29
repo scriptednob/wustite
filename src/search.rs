@@ -369,6 +369,7 @@ impl Default for Params {
             cont_history: true,
             singular: true,
             iir: true,
+            hist_lmr: true,
             ..Params::baseline()
         }
     }
