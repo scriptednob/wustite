@@ -41,3 +41,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo doc --no-deps
       - run: cargo test --doc --release
+
+  syzygy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --release --features shakmaty-syzygy --all-targets -- -D warnings
+      - run: cargo test --release --features shakmaty-syzygy
