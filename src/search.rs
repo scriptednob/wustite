@@ -935,9 +935,8 @@ impl<'a> Searcher<'a> {
             return self.qsearch::<PV>(pos, alpha, beta, ply);
         }
 
-        if PV {
-            self.pv_len[ply] = 0;
-        }
+        self.pv_len[ply] = 0;
+
         self.nodes += 1;
         if self.nodes & 1023 == 0 {
             self.poll();
@@ -1405,9 +1404,7 @@ impl<'a> Searcher<'a> {
         beta: i32,
         ply: usize,
     ) -> i32 {
-        if PV {
-            self.pv_len[ply] = 0;
-        }
+        self.pv_len[ply] = 0;
         self.nodes += 1;
         if self.nodes & 1023 == 0 {
             self.poll();
