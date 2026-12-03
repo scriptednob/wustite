@@ -18,8 +18,8 @@
 //! Without `--net`, games are played and labeled using the classical PeSTO eval.
 
 use std::env;
-use std::fs::OpenOptions;
-use std::io::{BufWriter, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -250,6 +250,13 @@ fn parse_settings() -> Result<Settings, String> {
     Ok(settings)
 }
 
+fn existing_positions(path: &str) -> u64 {
+    match File::open(path) {
+        Ok(file) => BufReader::new(file).lines().count() as u64,
+        Err(_) => 0,
+    }
+}
+
 fn main() -> ExitCode {
     let settings = match parse_settings() {
         Ok(settings) => settings,
@@ -274,7 +281,9 @@ fn main() -> ExitCode {
         }
     };
     let writer = Arc::new(Mutex::new(BufWriter::new(file)));
-    let written = Arc::new(AtomicU64::new(0));
+    let already = existing_positions(&settings.out);
+    eprintln!("resuming from {already} positions");
+    let written = Arc::new(AtomicU64::new(already));
     let games = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
 
