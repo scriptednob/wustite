@@ -102,6 +102,9 @@ pub mod nnue;
 pub mod perft;
 pub mod search;
 pub mod see;
+
+#[cfg(feature = "shakmaty-syzygy")]
+pub mod syzygy;
 pub mod time;
 pub mod tt;
 pub mod types;

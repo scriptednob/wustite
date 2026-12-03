@@ -233,6 +233,10 @@ impl Engine {
         );
         println!("option name EvalFile type string default <internal>");
         println!("option name Clear Hash type button");
+        #[cfg(feature = "shakmaty-syzygy")]
+        {
+            println!("option name SyzygyPath type string default <empty>");
+        }
         if cfg!(feature = "tune") {
             for line in tune_options(&self.params) {
                 println!("{line}");
@@ -410,6 +414,19 @@ impl Engine {
                 match result {
                     Ok(()) => self.tt.clear(),
                     Err(error) => println!("info string could not load network: {error}"),
+                }
+            }
+            "syzygypath" => {
+                self.stop_search();
+                #[cfg(feature = "shakmaty-syzygy")]
+                {
+                    if !crate::syzygy::set_path(&value) {
+                        println!("info string could not read Syzygy path {value}");
+                    }
+                }
+                #[cfg(not(feature = "shakmaty-syzygy"))]
+                {
+                    println!("info string built without shakmaty-syzygy");
                 }
             }
             "clear hash" => {
