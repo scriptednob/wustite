@@ -944,6 +944,13 @@ impl<'a> Searcher<'a> {
         if self.stopped {
             return 0;
         }
+        #[cfg(feature = "shakmaty-syzygy")]
+        {
+            if let Some(wdl) = crate::syzygy::probe_active(pos) {
+                self.pv_len[ply] = 0;
+                return wdl * (MATE_IN_MAX - 1 - ply as i32);
+            }
+        }
         if ply > self.seldepth {
             self.seldepth = ply;
         }
@@ -1412,6 +1419,13 @@ impl<'a> Searcher<'a> {
         if self.stopped {
             return 0;
         }
+        #[cfg(feature = "shakmaty-syzygy")]
+        {
+            if let Some(wdl) = crate::syzygy::probe_active(pos) {
+                self.pv_len[ply] = 0;
+                return wdl * (MATE_IN_MAX - 1 - ply as i32);
+            }
+        }
         if ply > self.seldepth {
             self.seldepth = ply;
         }
@@ -1571,6 +1585,18 @@ impl<'a> Searcher<'a> {
             return result;
         }
         result.best_move = root_moves[0];
+
+        #[cfg(feature = "shakmaty-syzygy")]
+        {
+            if let Some((mv, score)) = crate::syzygy::root_probe(root) {
+                result.best_move = mv;
+                result.score = score;
+                if report {
+                    self.report(1, score);
+                }
+                return result;
+            }
+        }
 
         let max_depth = self.limits.depth.clamp(1, MAX_PLY as i32 - 1);
         let mut previous = 0;
