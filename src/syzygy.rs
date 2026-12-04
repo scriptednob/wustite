@@ -104,29 +104,8 @@ pub fn set_path(path: &str) -> bool {
 ///
 /// Returns `None` when no tables are loaded, and otherwise forwards to
 /// [`Syzygy::probe`].
+#[allow(dead_code)]
 pub fn probe_active(pos: &Position) -> Option<i32> {
     let slot = TABLES.read().ok()?;
     slot.as_ref()?.probe(pos)
-}
-
-/// Pick the tablebase's best move for `pos`, if the tables cover it.
-///
-/// Returns the move and a score in the mate range, from the side to move's point
-/// of view. Returns `None` when no tables are loaded, the tables don't cover the
-/// position, or the result is not a win.
-pub fn root_probe(pos: &Position) -> Option<(crate::Move, i32)> {
-    let slot = TABLES.read().ok()?;
-    let syzygy = slot.as_ref()?;
-    let wdl = syzygy.probe(pos)?;
-    if wdl <= 0 {
-        return None;
-    }
-    let fen = pos.to_fen();
-    let parsed: Chess = Fen::from_ascii(fen.as_bytes())
-        .ok()?
-        .into_position(CastlingMode::Standard)
-        .ok()?;
-    let (best, _) = syzygy.tables.best_move(&parsed).ok()??;
-    let mv = crate::movegen::parse_move(pos, &best.to_uci(CastlingMode::Standard).to_string())?;
-    Some((mv, crate::search::MATE_IN_MAX - 1))
 }
