@@ -114,6 +114,11 @@ pub fn probe_active(pos: &Position) -> Option<i32> {
 /// Score for the tablebase result of `pos`, in centipawns from the side to move's
 /// point of view. Returns `None` when the tables can't answer.
 ///
+/// A draw scores `0`. A win or loss scores `TB_WIN` minus the distance to zero in
+/// plies, so a faster win scores higher and the search prefers it. The distance
+/// comes from the `.rtbz` files, so if they are missing the probe returns `None`
+/// and the search falls back to the network.
+///
 /// The piece count is checked before the probe, so positions with too many pieces
 /// return straight away.
 pub fn tb_score(pos: &Position) -> Option<i32> {
@@ -123,7 +128,24 @@ pub fn tb_score(pos: &Position) -> Option<i32> {
     if pieces > syzygy.tables.max_pieces() {
         return None;
     }
-    Some(syzygy.probe(pos)? * TB_WIN)
+    let wdl = syzygy.probe(pos)?;
+    if wdl == 0 {
+        return Some(0);
+    }
+    let fen = pos.to_fen();
+    let parsed: Chess = Fen::from_ascii(fen.as_bytes())
+        .ok()?
+        .into_position(CastlingMode::Standard)
+        .ok()?;
+    let plies = syzygy
+        .tables
+        .probe_dtz(&parsed)
+        .ok()?
+        .ignore_rounding()
+        .0
+        .abs()
+        .min(1000);
+    Some(wdl * (TB_WIN - plies))
 }
 
 /// Pick the tablebase's best move for `pos`, if the tables cover it and the result is
