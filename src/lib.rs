@@ -103,7 +103,7 @@ pub mod perft;
 pub mod search;
 pub mod see;
 
-#[cfg(feature = "shakmaty-syzygy")]
+#[cfg(feature = "syzygy")]
 pub mod syzygy;
 pub mod time;
 pub mod tt;

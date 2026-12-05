@@ -13,10 +13,12 @@
 //!   Material values and PSTs are folded into combined `[piece][square]` tables
 //!   at compile time.
 //! * **Mop-up ([`bare_king_eval`]):** Overrides the network when one side has
-//!   only a king and the other has at least a rook or queen. Self-play rarely
-//!   visits these endings so the net can get noisy there; a simple gradient
-//!   pushing the lone king to the edge and bringing our king closer lets the
-//!   search find mate cleanly.
+//!   only a king and the other can force mate with its remaining material: a
+//!   rook or queen, two bishops on opposite colours, or a bishop and a knight
+//!   without pawns. Self-play rarely visits these endings so the net can get
+//!   noisy there; a simple gradient pushing the lone king to the edge (or to the
+//!   bishop's corner) and bringing our king closer lets the search find mate
+//!   cleanly.
 //!
 //! ```
 //! use wustite::Position;
@@ -231,46 +233,99 @@ const CENTER_DISTANCE: [i32; 8] = [3, 2, 1, 0, 0, 1, 2, 3];
 const MOP_UP_EDGE: i32 = 40;
 /// Centipawns per Manhattan step our king closes in on the bare king.
 const MOP_UP_CLOSE: i32 = 14;
+/// Bitboard of the dark squares (a1 is dark), used to find a bishop's colour.
+const DARK_SQUARES: u64 = 0xAA55_AA55_AA55_AA55;
 
-/// Mop-up eval when one side has only a king and the other has at least a rook or queen.
+/// Sum of the non-king material for `side`, using the endgame piece values.
+fn piece_material(pos: &Position, side: Color) -> i32 {
+    let mut material = 0i32;
+    for piece_type in [
+        PieceType::Pawn,
+        PieceType::Knight,
+        PieceType::Bishop,
+        PieceType::Rook,
+        PieceType::Queen,
+    ] {
+        material += EG_VALUE[piece_type.idx()] * pos.pieces(side, piece_type).count() as i32;
+    }
+    material
+}
+
+/// Edge score for the weak king: `0` in the centre, up to `6` in a corner.
+fn center_edge(pos: &Position, weak: Color) -> i32 {
+    let weak_king = pos.king_square(weak);
+    CENTER_DISTANCE[weak_king.file() as usize] + CENTER_DISTANCE[weak_king.rank() as usize]
+}
+
+/// Edge score for the weak king measured to the nearest corner of the bishop's colour,
+/// scaled to `0..=7`. `dark` selects the dark corners (a1 and h8) over the light ones (h1 and a8).
+fn corner_edge(pos: &Position, weak: Color, dark: bool) -> i32 {
+    let corners: [usize; 2] = if dark { [0, 63] } else { [7, 56] };
+    let weak_king = pos.king_square(weak);
+    let to_corner = corners
+        .iter()
+        .map(|&corner| {
+            (weak_king.file() as i32 - (corner % 8) as i32).abs()
+                + (weak_king.rank() as i32 - (corner / 8) as i32).abs()
+        })
+        .min()
+        .unwrap_or(14);
+    (14 - to_corner) * 4
+}
+
+/// Combine material and edge terms with the king-proximity term, from the side to move's perspective.
+fn mop_up_score(pos: &Position, strong: Color, weak: Color, material: i32, edge: i32) -> i32 {
+    let weak_king = pos.king_square(weak);
+    let strong_king = pos.king_square(strong);
+    let file_gap = (weak_king.file() as i32 - strong_king.file() as i32).abs();
+    let rank_gap = (weak_king.rank() as i32 - strong_king.rank() as i32).abs();
+    let close = 14 - (file_gap + rank_gap);
+    let score = material + MOP_UP_EDGE * edge + MOP_UP_CLOSE * close;
+    if pos.side_to_move() == strong {
+        score + TEMPO
+    } else {
+        -score + TEMPO
+    }
+}
+
+/// Mop-up eval when one side has only a king and the other can force mate with its
+/// remaining material: a rook or queen (with any pawns), two bishops on opposite
+/// colours, or a bishop and a knight without pawns.
 ///
-/// Returns `None` for all other positions. Checked before NNUE in the search so
-/// basic mating endings don't get tripped up by network noise.
+/// Returns `None` for all other positions, which are left to the network.
 pub fn bare_king_eval(pos: &Position) -> Option<i32> {
     for strong in Color::ALL {
         let weak = strong.flip();
-        let weak_has_only_king = pos.color_bb(weak) == pos.pieces(weak, PieceType::King);
-        let heavy =
-            (pos.pieces(strong, PieceType::Rook) | pos.pieces(strong, PieceType::Queen)).any();
-        if !weak_has_only_king || !heavy {
+        if pos.color_bb(weak) != pos.pieces(weak, PieceType::King) {
             continue;
         }
 
-        let mut material = 0i32;
-        for piece_type in [
-            PieceType::Pawn,
-            PieceType::Knight,
-            PieceType::Bishop,
-            PieceType::Rook,
-            PieceType::Queen,
-        ] {
-            material += EG_VALUE[piece_type.idx()] * pos.pieces(strong, piece_type).count() as i32;
+        let rooks_queens =
+            pos.pieces(strong, PieceType::Rook) | pos.pieces(strong, PieceType::Queen);
+        let material = piece_material(pos, strong);
+
+        if rooks_queens.any() {
+            let edge = center_edge(pos, weak);
+            return Some(mop_up_score(pos, strong, weak, material, edge));
         }
 
-        let weak_king = pos.king_square(weak);
-        let strong_king = pos.king_square(strong);
-        let edge =
-            CENTER_DISTANCE[weak_king.file() as usize] + CENTER_DISTANCE[weak_king.rank() as usize];
-        let file_gap = (weak_king.file() as i32 - strong_king.file() as i32).abs();
-        let rank_gap = (weak_king.rank() as i32 - strong_king.rank() as i32).abs();
-        let close = 14 - (file_gap + rank_gap);
+        let bishops = pos.pieces(strong, PieceType::Bishop).0;
+        let knights = pos.pieces(strong, PieceType::Knight);
+        let pawns = pos.pieces(strong, PieceType::Pawn);
+        if pawns.any() {
+            continue;
+        }
 
-        let score = material + MOP_UP_EDGE * edge + MOP_UP_CLOSE * close;
-        return Some(if pos.side_to_move() == strong {
-            score + TEMPO
-        } else {
-            -score + TEMPO
-        });
+        let dark = bishops & DARK_SQUARES != 0;
+        let light = bishops & !DARK_SQUARES != 0;
+        if dark && light {
+            let edge = center_edge(pos, weak);
+            return Some(mop_up_score(pos, strong, weak, material, edge));
+        }
+        if (dark || light) && knights.any() {
+            let edge = corner_edge(pos, weak, dark);
+            return Some(mop_up_score(pos, strong, weak, material, edge));
+        }
     }
     None
 }

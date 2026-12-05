@@ -49,5 +49,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy --release --features shakmaty-syzygy --all-targets -- -D warnings
-      - run: cargo test --release --features shakmaty-syzygy
+      - run: cargo clippy --release --features syzygy --all-targets -- -D warnings
+      - run: cargo test --release --features syzygy

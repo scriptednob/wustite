@@ -1,4 +1,4 @@
-//! Syzygy endgame tablebase probing (WDL only), enabled by the `shakmaty-syzygy` feature.
+//! Syzygy endgame tablebase probing (WDL only), enabled by the `syzygy` feature.
 //!
 //! Tables are read from a directory of `.rtbw` and `.rtbz` files and shared by every
 //! search thread. A probe returns `None` when the position has castling rights, an en
@@ -30,7 +30,7 @@ static TABLES: RwLock<Option<Arc<Syzygy>>> = RwLock::new(None);
 /// should use the module-level [`set_path`] and [`probe_active`] instead, which
 /// manage the shared slot for them.
 pub struct Syzygy {
-    /// The shakmaty-syzygy table collection, indexed by material signature.
+    /// The syzygy table collection, indexed by material signature.
     tables: Tablebase<Chess>,
 }
 
