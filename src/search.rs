@@ -1626,7 +1626,9 @@ impl<'a> Searcher<'a> {
             if report && self.id == 0 {
                 self.report(depth, score);
             }
-
+            if score >= MATE_IN_MAX && self.id == 0 && !self.limits.infinite {
+                break;
+            }
             if self.id == 0 && !self.limits.infinite {
                 if let Some(soft) = self.limits.soft
                     && self.limit_clock() >= soft
