@@ -42,12 +42,12 @@ jobs:
       - run: cargo doc --no-deps
       - run: cargo test --doc --release
 
-  syzygy:
+  lite:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy --release --features syzygy --all-targets -- -D warnings
-      - run: cargo test --release --features syzygy
+      - run: cargo clippy --release --no-default-features --all-targets -- -D warnings
+      - run: cargo test --release --no-default-features

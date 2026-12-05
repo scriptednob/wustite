@@ -1,6 +1,6 @@
 [package]
 name = "wustite"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85.1"
 description = "A competitive chess engine, built with Rust and Python."
@@ -12,6 +12,7 @@ categories = ["games", "command-line-utilities"]
 exclude = [".github", "tools", "target"]
 
 [features]
+default = ["syzygy"]
 tune = []
 syzygy = ["dep:shakmaty-syzygy", "dep:shakmaty"]
 
