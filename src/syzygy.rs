@@ -17,6 +17,7 @@ use shakmaty::{CastlingMode, Chess};
 use shakmaty_syzygy::Tablebase;
 
 use crate::Position;
+use crate::types::Color;
 
 /// The active tablebases, or `None` when no path has been set.
 ///
@@ -109,3 +110,44 @@ pub fn probe_active(pos: &Position) -> Option<i32> {
     let slot = TABLES.read().ok()?;
     slot.as_ref()?.probe(pos)
 }
+
+/// Score for the tablebase result of `pos`, in centipawns from the side to move's
+/// point of view. Returns `None` when the tables can't answer.
+///
+/// The piece count is checked before the probe, so positions with too many pieces
+/// return straight away.
+pub fn tb_score(pos: &Position) -> Option<i32> {
+    let slot = TABLES.read().ok()?;
+    let syzygy = slot.as_ref()?;
+    let pieces = (pos.color_bb(Color::White) | pos.color_bb(Color::Black)).count() as usize;
+    if pieces > syzygy.tables.max_pieces() {
+        return None;
+    }
+    Some(syzygy.probe(pos)? * TB_WIN)
+}
+
+/// Pick the tablebase's best move for `pos`, if the tables cover it and the result is
+/// a win. Returns the move and `TB_WIN`.
+pub fn root_probe(pos: &Position) -> Option<(crate::Move, i32)> {
+    let slot = TABLES.read().ok()?;
+    let syzygy = slot.as_ref()?;
+    let pieces = (pos.color_bb(Color::White) | pos.color_bb(Color::Black)).count() as usize;
+    if pieces > syzygy.tables.max_pieces() {
+        return None;
+    }
+    if syzygy.probe(pos)? <= 0 {
+        return None;
+    }
+    let fen = pos.to_fen();
+    let parsed: Chess = Fen::from_ascii(fen.as_bytes())
+        .ok()?
+        .into_position(CastlingMode::Standard)
+        .ok()?;
+    let (best, _) = syzygy.tables.best_move(&parsed).ok()??;
+    let mv = crate::movegen::parse_move(pos, &best.to_uci(CastlingMode::Standard).to_string())?;
+    Some((mv, TB_WIN))
+}
+
+/// Centipawn score for a tablebase win. Chosen below `MATE_IN_MAX` so a tablebase
+/// result is never reported as a mate in N.
+pub const TB_WIN: i32 = 20_000;

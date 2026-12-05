@@ -944,6 +944,15 @@ impl<'a> Searcher<'a> {
         if self.stopped {
             return 0;
         }
+        #[cfg(feature = "syzygy")]
+        {
+            if ply > 0 {
+                if let Some(score) = crate::syzygy::tb_score(pos) {
+                    self.pv_len[ply] = 0;
+                    return score;
+                }
+            }
+        }
         if ply > self.seldepth {
             self.seldepth = ply;
         }
@@ -1412,6 +1421,15 @@ impl<'a> Searcher<'a> {
         if self.stopped {
             return 0;
         }
+        #[cfg(feature = "syzygy")]
+        {
+            if ply > 0 {
+                if let Some(score) = crate::syzygy::tb_score(pos) {
+                    self.pv_len[ply] = 0;
+                    return score;
+                }
+            }
+        }
         if ply > self.seldepth {
             self.seldepth = ply;
         }
@@ -1571,6 +1589,28 @@ impl<'a> Searcher<'a> {
             return result;
         }
         result.best_move = root_moves[0];
+
+        #[cfg(feature = "syzygy")]
+        {
+            if let Some((mv, score)) = crate::syzygy::root_probe(root) {
+                self.pv[0][0] = mv;
+                self.pv_len[0] = 1;
+                result.best_move = mv;
+                result.score = score;
+                result.pv = vec![mv];
+                if report {
+                    self.report(1, score);
+                }
+                if !self.limits.infinite {
+                    return result;
+                }
+                while !self.shared.stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                self.stopped = true;
+                return result;
+            }
+        }
 
         let max_depth = self.limits.depth.clamp(1, MAX_PLY as i32 - 1);
         let mut previous = 0;
