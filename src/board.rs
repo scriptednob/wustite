@@ -160,10 +160,7 @@ impl Position {
 
     /// Standard starting position.
     pub fn startpos() -> Position {
-        match Position::from_fen(START_FEN) {
-            Ok(pos) => pos,
-            Err(_) => Position::empty(),
-        }
+        Position::from_fen(START_FEN).expect("START_FEN is a valid FEN")
     }
 
     /// Side whose turn it is.

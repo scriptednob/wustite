@@ -1,7 +1,9 @@
 //! # Wustite
 //!
-//! A UCI chess engine written in Rust with zero external crates, using an NNUE
-//! network trained entirely with the tools in this repository.
+//! A UCI chess engine written in Rust, using an NNUE network trained with the
+//! tools in this repository. Default builds include Syzygy tablebase probing
+//! via the `syzygy` feature; build with `--no-default-features` for zero
+//! external crates.
 //!
 //! The crate builds both the `wustite` binary and a library you can call
 //! directly for move generation, perft, static evaluation, or search.
@@ -73,6 +75,7 @@
 //! | [`perft`] | Perft, `divide`, and the reference test suite |
 //! | [`eval`] | Classical PeSTO evaluation and bare-king mop-up |
 //! | [`see`] | Static exchange evaluation |
+//! | `syzygy` | Syzygy endgame tablebase loading and probing (behind the `syzygy` feature) |
 //! | [`nnue`] | NNUE inference, incremental accumulators, SIMD kernels, and file I/O |
 //! | [`tt`] | Lockless shared transposition table |
 //! | [`search`] | PVS alpha-beta, iterative deepening, pruning, move ordering, Lazy SMP |

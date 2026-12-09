@@ -143,7 +143,7 @@ pub fn perft(pos: &Position, depth: u32) -> u64 {
 /// Run perft for each legal root move, sorted alphabetically by UCI string.
 ///
 /// Sorting makes the output easy to diff against Stockfish or another engine's
-/// `go perft`. Summing the counts matches `perft(pos, depth)`.
+/// `go perft`. For `depth >= 1`, summing the counts matches `perft(pos, depth)`.
 pub fn divide(pos: &Position, depth: u32) -> Vec<(Move, u64)> {
     let mut list = MoveList::new();
     generate::<GEN_ALL>(pos, &mut list);

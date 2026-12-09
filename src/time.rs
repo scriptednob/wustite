@@ -58,7 +58,7 @@ pub struct GoParams {
     pub movestogo: Option<u64>,
     /// Exact search time in milliseconds.
     pub movetime: Option<u64>,
-    /// Depth limit in plies, clamped to `1..MAX_PLY - 1`.
+    /// Depth limit in plies, clamped to `1..=MAX_PLY - 1`.
     pub depth: Option<i32>,
     /// Approximate node budget.
     pub nodes: Option<u64>,

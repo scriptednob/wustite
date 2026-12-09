@@ -1,13 +1,14 @@
-//! Syzygy endgame tablebase probing (WDL only), enabled by the `syzygy` feature.
+//! Syzygy endgame tablebase probing (WDL and DTZ), enabled by the `syzygy` feature.
 //!
-//! Tables are read from a directory of `.rtbw` and `.rtbz` files and shared by every
-//! search thread. A probe returns `None` when the position has castling rights, an en
-//! passant square, or more pieces than the loaded tables cover, and when the result
-//! is ambiguous because the 50-move rule could change the outcome. In each of those
-//! cases the search falls back to the network.
+//! Tables are read from a directory of `.rtbw` (WDL) and `.rtbz` (DTZ) files and
+//! shared by every search thread. Probing is skipped when the position has castling
+//! rights, an en passant square, or more pieces than the loaded tables cover, and
+//! when the WDL result is ambiguous because the 50-move rule could change the
+//! outcome. In each of those cases the search falls back to the network.
 //!
 //! The loaded tables live in a process-wide slot, so `setoption name SyzygyPath`
-//! replaces them for every search thread at once.
+//! replaces them for every search thread at once. Call [`set_path`] to configure
+//! the folder, [`root_probe`] at the search root, and [`tb_score`] inside search.
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -17,7 +18,6 @@ use shakmaty::{CastlingMode, Chess};
 use shakmaty_syzygy::Tablebase;
 
 use crate::Position;
-use crate::types::Color;
 
 /// The active tablebases, or `None` when no path has been set.
 ///
@@ -36,7 +36,7 @@ pub struct Syzygy {
 }
 
 impl Syzygy {
-    /// Load every `.rtbw` file in `path`.
+    /// Load all `.rtbw` and `.rtbz` tablebase files in `path`.
     ///
     /// Returns `None` if the directory can't be read. An empty directory is not
     /// an error: the result simply covers no positions.
@@ -44,6 +44,25 @@ impl Syzygy {
         let mut tables = Tablebase::new();
         tables.add_directory(path).ok()?;
         Some(Syzygy { tables })
+    }
+
+    fn to_chess(&self, pos: &Position) -> Option<Chess> {
+        if pos.castling() != 0 || pos.ep_square().is_some() {
+            return None;
+        }
+        if pos.occupied().count() as usize > self.tables.max_pieces() {
+            return None;
+        }
+        let fen = pos.to_fen();
+        Fen::from_ascii(fen.as_bytes())
+            .ok()?
+            .into_position(CastlingMode::Standard)
+            .ok()
+    }
+
+    fn probe_wdl_chess(&self, chess: &Chess) -> Option<i32> {
+        let wdl = self.tables.probe_wdl(chess).ok()?.unambiguous()?;
+        Some(wdl.signum())
     }
 
     /// Probe the win/draw/loss result for `pos`.
@@ -57,48 +76,25 @@ impl Syzygy {
     /// position has more pieces than the loaded tables cover, and when the result is
     /// ambiguous.
     pub fn probe(&self, pos: &Position) -> Option<i32> {
-        let fen = pos.to_fen();
-        let fields: Vec<&str> = fen.split(' ').collect();
-        if fields.len() < 4 || fields[2] != "-" || fields[3] != "-" {
-            return None;
-        }
-        let pieces = fields[0]
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic())
-            .count();
-        if pieces > self.tables.max_pieces() {
-            return None;
-        }
-        let chess: Chess = Fen::from_ascii(fen.as_bytes())
-            .ok()?
-            .into_position(CastlingMode::Standard)
-            .ok()?;
-        let wdl = self.tables.probe_wdl(&chess).ok()?.unambiguous()?;
-        Some(wdl.signum())
+        let chess = self.to_chess(pos)?;
+        self.probe_wdl_chess(&chess)
     }
 }
 
 /// Load the tables in `path` for every search, or turn tablebases off when `path` is empty.
 ///
-/// Returns `false` when the directory can't be read, and leaves the previously
-/// loaded tables in place. Returns `true` on success, or when `path` is empty and
-/// the tables have been cleared.
+/// Returns `false` when the directory can't be read (or the shared slot lock is
+/// poisoned), leaving any previously loaded tables in place.
 pub fn set_path(path: &str) -> bool {
-    if path.is_empty() {
-        if let Ok(mut slot) = TABLES.write() {
-            *slot = None;
+    let replacement = if path.is_empty() {
+        None
+    } else {
+        match Syzygy::load(Path::new(path)) {
+            Some(syzygy) => Some(Arc::new(syzygy)),
+            None => return false,
         }
-        return true;
-    }
-    match Syzygy::load(Path::new(path)) {
-        Some(syzygy) => {
-            if let Ok(mut slot) = TABLES.write() {
-                *slot = Some(Arc::new(syzygy));
-            }
-            true
-        }
-        None => false,
-    }
+    };
+    TABLES.write().map(|mut slot| *slot = replacement).is_ok()
 }
 
 /// Probe the currently loaded tables for `pos`.
@@ -124,19 +120,11 @@ pub fn probe_active(pos: &Position) -> Option<i32> {
 pub fn tb_score(pos: &Position) -> Option<i32> {
     let slot = TABLES.read().ok()?;
     let syzygy = slot.as_ref()?;
-    let pieces = (pos.color_bb(Color::White) | pos.color_bb(Color::Black)).count() as usize;
-    if pieces > syzygy.tables.max_pieces() {
-        return None;
-    }
-    let wdl = syzygy.probe(pos)?;
+    let parsed = syzygy.to_chess(pos)?;
+    let wdl = syzygy.probe_wdl_chess(&parsed)?;
     if wdl == 0 {
         return Some(0);
     }
-    let fen = pos.to_fen();
-    let parsed: Chess = Fen::from_ascii(fen.as_bytes())
-        .ok()?
-        .into_position(CastlingMode::Standard)
-        .ok()?;
     let plies = syzygy
         .tables
         .probe_dtz(&parsed)
@@ -153,18 +141,10 @@ pub fn tb_score(pos: &Position) -> Option<i32> {
 pub fn root_probe(pos: &Position) -> Option<(crate::Move, i32)> {
     let slot = TABLES.read().ok()?;
     let syzygy = slot.as_ref()?;
-    let pieces = (pos.color_bb(Color::White) | pos.color_bb(Color::Black)).count() as usize;
-    if pieces > syzygy.tables.max_pieces() {
+    let parsed = syzygy.to_chess(pos)?;
+    if syzygy.probe_wdl_chess(&parsed)? <= 0 {
         return None;
     }
-    if syzygy.probe(pos)? <= 0 {
-        return None;
-    }
-    let fen = pos.to_fen();
-    let parsed: Chess = Fen::from_ascii(fen.as_bytes())
-        .ok()?
-        .into_position(CastlingMode::Standard)
-        .ok()?;
     let (best, _) = syzygy.tables.best_move(&parsed).ok()??;
     let mv = crate::movegen::parse_move(pos, &best.to_uci(CastlingMode::Standard).to_string())?;
     Some((mv, TB_WIN))

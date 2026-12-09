@@ -132,11 +132,14 @@ The `syzygy` feature reads Syzygy tables from a folder. Set the folder with:
 setoption name SyzygyPath value C:\path\to\syzygy
 ```
 
-The folder needs both file types for each material set. The `.rtbw` files give win, draw or loss. The `.rtbz` files give distance information, and the probe refuses to answer without them, so a folder with only `.rtbw` files gives no results.
+The folder needs both file types for each material set. The `.rtbw` files give win, draw or loss, and the `.rtbz` files give distance-to-zero information. Draws can be answered from `.rtbw` files alone, while wins, losses and root move selection need `.rtbz` files as well and fall back to the search if they are missing.
 
 The tables are on the Lichess tablebase mirror, in the `3-4-5-wdl` and `3-4-5-dtz` folders. Start with the 3-piece and 4-piece files. The 5-piece set is very large.
 
-The search does not use the tables yet. The option loads them, and a probe function exists, but nothing calls it. Scores and move choice still come from the search and the network. Using the tables inside the search is the next step.
+When tables are loaded, the search probes [`root_probe`][root_probe] at the root for winning positions and [`tb_score`][tb_score] at interior nodes (`ply > 0`) to cut off with exact tablebase scores.
+
+[root_probe]: src/syzygy.rs
+[tb_score]: src/syzygy.rs
 
 ## Architecture
 
@@ -165,7 +168,7 @@ Strength tests run through `tools/sprt.py`, which needs Python 3 and [fastchess]
 ```sh
 python tools/sprt.py
 python tools/sprt.py --base v0.4.2
-python tools/sprt.py --new-options histlmr=1 --elo1 5
+python tools/sprt.py --new-options probcut=1 --elo1 5
 ```
 
 The first command tests your working tree against the last commit. The second tests it against a tag, branch or commit. The third turns on a search option for the new side only.

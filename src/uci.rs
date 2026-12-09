@@ -41,6 +41,7 @@
 //! | `Ponder` | check | `false` | | Advertises pondering support to the GUI |
 //! | `UseNNUE` | check | `true` | | Toggle between NNUE and classical PeSTO |
 //! | `EvalFile` | string | `<internal>` | | Path to a `.nnue` file, or `<internal>` |
+//! | `SyzygyPath` | string | `<empty>` | | Folder of Syzygy `.rtbw`/`.rtbz` files (`syzygy` feature only) |
 //! | `Clear Hash` | button | | | Wipe the transposition table |
 //!
 //! Option names are case-insensitive. Every search flag and margin in [`Params`]
@@ -53,7 +54,7 @@
 //!
 //! ```text
 //! > uci
-//! < id name Wustite (these brackets represent latest version number because updating this is tedious)
+//! < id name Wustite <version>
 //! < id author Taheem
 //! < option name Hash type spin default 16 min 1 max 65536
 //! < ...
@@ -482,6 +483,7 @@ fn tune_options(p: &Params) -> Vec<String> {
         ("singular", p.singular),
         ("probcut", p.probcut),
         ("tteval", p.tt_eval),
+        ("correctionhistory", p.correction_history),
         ("histlmr", p.hist_lmr),
         ("histpruning", p.hist_pruning),
     ];
@@ -520,7 +522,7 @@ mod tests {
     #[test]
     fn every_tune_option_is_accepted() {
         let lines = tune_options(&Params::default());
-        assert_eq!(lines.len(), 28);
+        assert_eq!(lines.len(), 29);
         for line in lines {
             let name = line.split_whitespace().nth(2).unwrap();
             assert!(Params::default().set(name, 1), "{name}");

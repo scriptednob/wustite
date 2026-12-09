@@ -313,8 +313,11 @@ fn main() -> ExitCode {
                         text.push_str(&format!("{};{};{}\n", record.fen, record.score, wdl));
                     }
                     if let Ok(mut out) = writer.lock() {
-                        let _ = out.write_all(text.as_bytes());
-                        let _ = out.flush();
+                        if let Err(error) =
+                            out.write_all(text.as_bytes()).and_then(|()| out.flush())
+                        {
+                            eprintln!("write error: {error}");
+                        }
                     }
                     written.fetch_add(records.len() as u64, Ordering::Relaxed);
                     games.fetch_add(1, Ordering::Relaxed);
@@ -346,7 +349,9 @@ fn main() -> ExitCode {
     });
 
     if let Ok(mut out) = writer.lock() {
-        let _ = out.flush();
+        if let Err(error) = out.flush() {
+            eprintln!("flush error: {error}");
+        }
     }
     eprintln!(
         "done: {} positions in {:.0}s",

@@ -18,6 +18,9 @@
 //!   scout `(alpha, alpha + 1)` first and only re-search on a surprise.
 //! * **Quiescence:** At depth 0, resolves captures and promotions with
 //!   stand-pat and SEE filtering (or all evasions when in check).
+//! * **Syzygy (`syzygy` feature):** When tablebases are loaded, winning root
+//!   positions are answered directly via [`crate::syzygy::root_probe`], and
+//!   interior nodes (`ply > 0`) return [`crate::syzygy::tb_score`] when covered.
 //! * **Lazy SMP:** With multiple threads, helpers search the same root using
 //!   staggered depth skips (`SKIP_SIZE`/`SKIP_PHASE`) and cooperate strictly
 //!   through the shared transposition table. Only thread 0 checks limits and
@@ -34,7 +37,7 @@
 //! | --- | --- | --- |
 //! | Check extension | always | Extend 1 ply while in check |
 //! | Mate-distance pruning | always | Tighten `(alpha, beta)` to fastest possible mate from this ply |
-//! | TT cutoffs | always | Return deep enough matching bounds on non-PV nodes |
+//! | TT cutoffs | always | Return deep enough matching bounds on non-PV nodes (`halfmove_clock < 90`) |
 //! | Internal iterative reduction (`iir`) | on | Reduce 1 ply at depth >= 4 when no TT move exists |
 //! | Reverse futility (`rfp`) | on | At depth <= 8, return eval if `eval - margin * (depth - improving) >= beta` |
 //! | Null-move pruning (`nmp`) | on | Free move with `R = 3 + depth/4 + min((eval - beta)/200, 3)`; verified at depth >= 12 |
@@ -44,11 +47,13 @@
 //! | SEE pruning (`seepruning`) | on | At depth <= 8, skip moves whose SEE falls below `-margin * depth` |
 //! | Singular extensions (`singular`) | on | Extend a clearly superior TT move (+1, or +2 non-PV), multi-cut, or negative-extend |
 //! | TT eval (`tteval`) | on | Refine static eval with a directionally valid TT score |
+//! | Correction history (`correctionhistory`) | off | Shift static eval by a per-thread table keyed by pawn structure and side to move |
 //! | Continuation history (`conthistory`) | on | Quiet history conditioned on 1- and 2-ply previous moves |
+//! | History LMR (`histlmr`) | on | Adjust LMR reductions by `quiet_history / 6144` |
 //! | Razoring (`razoring`) | off | Verify low-eval shallow nodes with qsearch |
 //! | ProbCut (`probcut`) | off | Shallow tactical search against a raised beta |
 //! | Capture history (`capturehistory`) | off | History table for captures by `(piece, to, victim)` |
-//! | History pruning / LMR (`histpruning`, `histlmr`) | off | Prune or adjust LMR based on quiet history |
+//! | History pruning (`histpruning`) | off | At depth <= 4, prune quiet moves with `quiet_history < -margin * depth` |
 //!
 //! # Move ordering
 //!
@@ -126,9 +131,14 @@ const HIST_CAP: usize = 512;
 const HISTORY_MAX: i32 = 16_384;
 /// Stack size given to Lazy SMP helper threads.
 const THREAD_STACK_BYTES: usize = 64 * 1024 * 1024;
+/// Entries per side in the correction history table (power of two).
+const CORR_SIZE: usize = 16_384;
 
 /// Move-ordering score for the TT move.
 const TT_MOVE_SCORE: i32 = 1 << 30;
+/// Quiescence futility margin in centipawns. A capture is skipped when the static
+/// eval, plus this margin and the captured piece's value, can't reach `alpha`.
+const QS_FUTILITY_MARGIN: i32 = 400;
 /// Base move-ordering score for SEE >= 0 captures and queen promotions.
 const GOOD_CAPTURE: i32 = 1 << 28;
 /// Base move-ordering score for killer moves.
@@ -187,6 +197,32 @@ const fn build_lmr() -> [[u8; 64]; 64] {
 /// Precomputed LMR reductions indexed `[depth][move_count]`.
 static LMR_TABLE: [[u8; 64]; 64] = build_lmr();
 
+/// Splitmix64 finalizer used to derive pawn hash keys at compile time.
+const fn splitmix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Build the pawn key table, one 64-entry row per colour.
+const fn build_pawn_keys() -> [[u64; 64]; 2] {
+    let mut table = [[0u64; 64]; 2];
+    let mut color = 0;
+    while color < 2 {
+        let mut sq = 0;
+        while sq < 64 {
+            table[color][sq] = splitmix((color as u64) << 8 | sq as u64);
+            sq += 1;
+        }
+        color += 1;
+    }
+    table
+}
+
+/// Pawn hash keys indexed `[colour][square]`.
+static PAWN_KEYS: [[u64; 64]; 2] = build_pawn_keys();
+
 /// Feature switches and pruning margins for the search.
 ///
 /// [`Params::default`] is the shipping setup; [`Params::baseline`] turns every
@@ -234,6 +270,8 @@ pub struct Params {
     pub probcut: bool,
     /// Refine static eval using directionally valid TT scores.
     pub tt_eval: bool,
+    /// Shift static eval by the pawn-structure correction table.
+    pub correction_history: bool,
     /// Scale LMR reductions by quiet move history.
     pub hist_lmr: bool,
     /// Use NNUE evaluation (`false` falls back to classical PeSTO).
@@ -292,6 +330,7 @@ impl Params {
             singular: false,
             probcut: false,
             tt_eval: false,
+            correction_history: false,
             hist_lmr: false,
             nnue: true,
             hist_pruning: false,
@@ -316,7 +355,7 @@ impl Params {
     ///
     /// | Booleans | Numbers |
     /// | --- | --- |
-    /// | `aspiration`, `lmr`, `nmp`, `rfp`, `razoring`, `futility`, `lmp`, `seepruning`, `iir`, `capturehistory`, `conthistory`, `singular`, `probcut`, `tteval`, `histlmr`, `usennue`, `histpruning` | `rfpmargin`, `razormargin`, `futilitybase`, `futilityslope`, `nmpbase`, `nmpverifydepth`, `seecapturemargin`, `seequietmargin`, `aspirationdelta`, `probcutmargin`, `singulardepth`, `histprunemargin` |
+    /// | `aspiration`, `lmr`, `nmp`, `rfp`, `razoring`, `futility`, `lmp`, `seepruning`, `iir`, `capturehistory`, `conthistory`, `singular`, `probcut`, `tteval`, `correctionhistory`, `histlmr`, `usennue`, `histpruning` | `rfpmargin`, `razormargin`, `futilitybase`, `futilityslope`, `nmpbase`, `nmpverifydepth`, `seecapturemargin`, `seequietmargin`, `aspirationdelta`, `probcutmargin`, `singulardepth`, `histprunemargin` |
     pub fn set(&mut self, name: &str, value: i32) -> bool {
         let flag = value != 0;
         match name.to_ascii_lowercase().as_str() {
@@ -334,6 +373,7 @@ impl Params {
             "singular" => self.singular = flag,
             "probcut" => self.probcut = flag,
             "tteval" => self.tt_eval = flag,
+            "correctionhistory" => self.correction_history = flag,
             "histlmr" => self.hist_lmr = flag,
             "usennue" => self.nnue = flag,
             "histpruning" => self.hist_pruning = flag,
@@ -439,12 +479,13 @@ impl Default for SharedState {
 /// Flattened continuation-history size (`12 * 64 * 12 * 64`).
 const CONT_SIZE: usize = 12 * 64 * 12 * 64;
 
-/// Per-thread move-ordering tables (butterfly, counter-move, capture, and continuation history) persisted across moves in a game.
+/// Per-thread move-ordering tables (butterfly, counter-move, capture, continuation history, and pawn-keyed correction history) persisted across moves in a game.
 pub struct Heuristics {
     butterfly: [[[i16; 64]; 64]; 2],
     counter: [[Move; 64]; 12],
     capture: [[[i16; 6]; 64]; 12],
     cont: Box<[i16]>,
+    correction: Box<[i32]>,
 }
 
 impl Heuristics {
@@ -455,6 +496,7 @@ impl Heuristics {
             counter: [[Move::NONE; 64]; 12],
             capture: [[[0; 6]; 64]; 12],
             cont: vec![0i16; CONT_SIZE].into_boxed_slice(),
+            correction: vec![0i32; 2 * CORR_SIZE].into_boxed_slice(),
         })
     }
 
@@ -464,6 +506,7 @@ impl Heuristics {
         self.counter = [[Move::NONE; 64]; 12];
         self.capture = [[[0; 6]; 64]; 12];
         self.cont.fill(0);
+        self.correction.fill(0);
     }
 }
 
@@ -480,6 +523,23 @@ fn gravity(entry: &mut i16, bonus: i32) {
     *entry = (current + bonus - current * bonus.abs() / HISTORY_MAX) as i16;
 }
 
+/// Hash of the pawn structure for both colours, from the per-square keys in [`PAWN_KEYS`].
+fn pawn_key(pos: &Position) -> u64 {
+    let mut key = 0u64;
+    for color in Color::ALL {
+        for sq in pos.pieces(color, PieceType::Pawn) {
+            key ^= PAWN_KEYS[color.idx()][sq.idx()];
+        }
+    }
+    key
+}
+
+/// Index into [`Heuristics::correction`] for the side to move and its pawn structure.
+#[inline(always)]
+fn correction_index(pos: &Position) -> usize {
+    pos.side_to_move().idx() * CORR_SIZE + (pawn_key(pos) as usize & (CORR_SIZE - 1))
+}
+
 /// Extract `(attacker_piece, to_sq, victim_type)` for a capture, or `None` for quiet moves.
 fn capture_slot(pos: &Position, mv: Move) -> Option<(usize, usize, usize)> {
     if !mv.is_capture() {
@@ -492,6 +552,16 @@ fn capture_slot(pos: &Position, mv: Move) -> Option<(usize, usize, usize)> {
     };
     let piece = pos.piece_on(mv.from_sq())?.idx();
     Some((piece, mv.to_sq().idx(), victim))
+}
+
+fn piece_value(pos: &Position, mv: Move) -> i32 {
+    if mv.is_en_passant() {
+        return crate::eval::EG_VALUE[PieceType::Pawn.idx()];
+    }
+    match pos.piece_on(mv.to_sq()) {
+        Some(piece) => crate::eval::EG_VALUE[piece.piece_type().idx()],
+        None => 0,
+    }
 }
 
 /// Best move, score, depth, node count, and PV returned by [`think`].
@@ -521,7 +591,6 @@ struct StackEntry {
     excluded: Move,
 }
 
-/// Default empty [`StackEntry`].
 const EMPTY_ENTRY: StackEntry = StackEntry {
     static_eval: NO_EVAL,
     killers: [Move::NONE; 2],
@@ -529,6 +598,19 @@ const EMPTY_ENTRY: StackEntry = StackEntry {
     piece: 0,
     excluded: Move::NONE,
 };
+
+#[inline(always)]
+fn pick_move(list: &mut MoveList, scores: &mut [i32; MAX_MOVES], start: usize) -> Move {
+    let mut pick = start;
+    for j in start + 1..list.len() {
+        if scores[j] > scores[pick] {
+            pick = j;
+        }
+    }
+    list.swap(start, pick);
+    scores.swap(start, pick);
+    list[start]
+}
 
 /// Convert a root-relative mate score to node-relative distance before storing in the TT.
 #[inline(always)]
@@ -733,14 +815,12 @@ impl<'a> Searcher<'a> {
         pos.make_null_move()
     }
 
-    /// Push local un-flushed nodes to `shared.nodes`.
     fn flush_nodes(&mut self) {
         let delta = self.nodes - self.flushed;
         self.flushed = self.nodes;
         self.shared.nodes.fetch_add(delta, Ordering::Relaxed);
     }
 
-    /// Mark this searcher stopped and raise the global `shared.stop` flag.
     fn trigger_stop(&mut self) {
         self.stopped = true;
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -773,16 +853,19 @@ impl<'a> Searcher<'a> {
 
     /// Check insufficient material, 50-move rule (excluding checkmate), and repetition (2-fold inside tree, 3-fold across root).
     fn is_draw(&self, pos: &Position, ply: usize) -> bool {
+        debug_assert!(self.hist_len > 0 && self.hist_len <= HIST_CAP);
         if pos.insufficient_material() {
             return true;
         }
         let halfmove = pos.halfmove_clock() as usize;
         if halfmove >= 100 {
+            // Checkmate takes precedence over the 50-move rule.
             return !pos.in_check() || !legal_moves(pos).is_empty();
         }
         let end = halfmove.min(self.hist_len - 1);
         let key = pos.hash();
         let mut seen = 0;
+        // A repetition takes at least 4 plies and can only match with the same side to move.
         let mut back = 4;
         while back <= end {
             if self.hist[self.hist_len - 1 - back] == key {
@@ -799,16 +882,16 @@ impl<'a> Searcher<'a> {
         false
     }
 
-    /// Push a position hash onto the repetition stack.
     #[inline(always)]
     fn push_hash(&mut self, key: u64) {
+        debug_assert!(self.hist_len < HIST_CAP);
         self.hist[self.hist_len] = key;
         self.hist_len += 1;
     }
 
-    /// Pop the latest hash from the repetition stack.
     #[inline(always)]
     fn pop_hash(&mut self) {
+        debug_assert!(self.hist_len > 0);
         self.hist_len -= 1;
     }
 
@@ -876,6 +959,28 @@ impl<'a> Searcher<'a> {
         if let Some((piece, to, victim)) = capture_slot(pos, mv) {
             gravity(&mut self.heur.capture[piece][to][victim], bonus);
         }
+    }
+
+    /// Correction history offset (in centipawns) for the current position's pawn structure.
+    fn correction(&self, pos: &Position) -> i32 {
+        self.heur.correction[correction_index(pos)] / 256
+    }
+
+    /// Move the correction entry toward `best - raw` when the bound agrees with the raw static eval.
+    fn update_correction(&mut self, pos: &Position, raw: i32, best: i32, bound: Bound, depth: i32) {
+        let agrees = match bound {
+            Bound::Exact => true,
+            Bound::Lower => best > raw,
+            Bound::Upper => best < raw,
+            Bound::None => false,
+        };
+        if !agrees {
+            return;
+        }
+        let target = (best - raw).clamp(-256, 256) * 256;
+        let weight = (depth + 1).clamp(1, 16);
+        let entry = &mut self.heur.correction[correction_index(pos)];
+        *entry += (target - *entry) * weight / 64;
     }
 
     /// Fill `scores` for every move in `list` (TT -> tactical -> killers -> counter -> quiet history).
@@ -991,6 +1096,7 @@ impl<'a> Searcher<'a> {
                 && excluded.is_none()
                 && entry.depth >= depth
                 && bound_allows(entry.bound, tt_score, alpha, beta)
+                // Disable TT cutoffs near the 50-move draw boundary so repetition/draw checks stay exact.
                 && pos.halfmove_clock() < 90
             {
                 return tt_score;
@@ -1022,6 +1128,9 @@ impl<'a> Searcher<'a> {
             if usable {
                 eval = tt_score;
             }
+        }
+        if p.correction_history && !in_check {
+            eval += self.correction(pos);
         }
 
         if p.iir && depth >= 4 && tt_move.is_none() {
@@ -1058,6 +1167,7 @@ impl<'a> Searcher<'a> {
                 && depth >= 3
                 && eval >= beta
                 && beta > -MATE_IN_MAX
+                && ply > 0
                 && ply >= self.nmp_min_ply
                 && !self.stack[ply - 1].mv.is_none()
                 && pos.has_non_pawn_material(us)
@@ -1078,6 +1188,7 @@ impl<'a> Searcher<'a> {
                     if depth < p.nmp_verify_depth {
                         return score;
                     }
+                    // Suppress nested null moves in the verification subtree to catch zugzwang.
                     let saved = self.nmp_min_ply;
                     self.nmp_min_ply = ply + 3 * (depth - reduction) as usize / 4;
                     let verify = self.search::<false>(pos, beta - 1, beta, depth - reduction, ply);
@@ -1104,17 +1215,8 @@ impl<'a> Searcher<'a> {
                 generate::<GEN_TACTICAL>(pos, &mut caps);
                 let mut cap_scores = [0i32; MAX_MOVES];
                 self.score_moves(pos, &caps, tt_move, ply, &mut cap_scores);
-                let cap_len = caps.len();
-                for i in 0..cap_len {
-                    let mut pick = i;
-                    for j in i + 1..cap_len {
-                        if cap_scores[j] > cap_scores[pick] {
-                            pick = j;
-                        }
-                    }
-                    caps.swap(i, pick);
-                    cap_scores.swap(i, pick);
-                    let mv = caps[i];
+                for i in 0..caps.len() {
+                    let mv = pick_move(&mut caps, &mut cap_scores, i);
                     if !see_ge(pos, mv, pc_beta - eval) {
                         continue;
                     }
@@ -1171,18 +1273,8 @@ impl<'a> Searcher<'a> {
         let mut captures = [Move::NONE; 32];
         let mut capture_count = 0usize;
         let mut skip_quiets = false;
-        let len = list.len();
-
-        for i in 0..len {
-            let mut pick = i;
-            for j in i + 1..len {
-                if scores[j] > scores[pick] {
-                    pick = j;
-                }
-            }
-            list.swap(i, pick);
-            scores.swap(i, pick);
-            let mv = list[i];
+        for i in 0..list.len() {
+            let mv = pick_move(&mut list, &mut scores, i);
             let is_capture = mv.is_capture();
             let is_quiet = !is_capture && !mv.is_promotion();
             if mv == excluded {
@@ -1362,6 +1454,10 @@ impl<'a> Searcher<'a> {
                 depth,
                 bound,
             );
+            if p.correction_history && !in_check && (best_move.is_none() || !best_move.is_capture())
+            {
+                self.update_correction(pos, static_eval, best, bound, depth);
+            }
         }
         best
     }
@@ -1487,19 +1583,16 @@ impl<'a> Searcher<'a> {
 
         let original_alpha = alpha;
         let mut best_move = Move::NONE;
-        let len = list.len();
-        for i in 0..len {
-            let mut pick = i;
-            for j in i + 1..len {
-                if scores[j] > scores[pick] {
-                    pick = j;
-                }
-            }
-            list.swap(i, pick);
-            scores.swap(i, pick);
-            let mv = list[i];
+        for i in 0..list.len() {
+            let mv = pick_move(&mut list, &mut scores, i);
 
             if !in_check && mv != tt_move && scores[i] < 0 {
+                continue;
+            }
+            if !in_check
+                && !mv.is_promotion()
+                && static_eval + QS_FUTILITY_MARGIN + piece_value(pos, mv) <= alpha
+            {
                 continue;
             }
 
@@ -1717,11 +1810,16 @@ pub fn think(
         for (i, heur) in helpers.iter_mut().enumerate() {
             let id = i + 1;
             let builder = std::thread::Builder::new().stack_size(THREAD_STACK_BYTES);
-            let _ = builder.spawn_scoped(scope, move || {
+            // Helper threads are optional: if spawning fails, thread 0 still completes the search.
+            if let Err(error) = builder.spawn_scoped(scope, move || {
                 let mut searcher =
                     Searcher::new(id, tt, shared, limits, params, heur, root, game_hist);
                 searcher.iterate(root, false);
-            });
+            }) {
+                if report {
+                    println!("info string could not start helper thread {id}: {error}");
+                }
+            }
         }
 
         let mut main = Searcher::new(0, tt, shared, limits, params, main_heur, root, game_hist);

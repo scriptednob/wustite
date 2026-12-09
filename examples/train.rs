@@ -520,14 +520,13 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut samples: Vec<Sample> = Vec::new();
     let mut validation_fens: Vec<(String, f32)> = Vec::new();
     let mut rng = Rng::new(settings.seed);
     let mut train: Vec<Sample> = Vec::new();
     let mut validation: Vec<Sample> = Vec::new();
     'outer: for text in &texts {
         for raw in text.lines() {
-            if samples.len() + train.len() + validation.len() >= settings.limit {
+            if train.len() + validation.len() >= settings.limit {
                 break 'outer;
             }
             let Some(line) = parse_line(raw) else {
@@ -547,7 +546,6 @@ fn main() -> ExitCode {
             }
         }
     }
-    samples.clear();
     drop(texts);
     eprintln!(
         "loaded {} training and {} validation positions in {:.1}s",

@@ -184,12 +184,10 @@ impl Default for Accumulator {
     }
 }
 
-/// Read a little-endian `i16` at `offset`.
 fn read_i16(bytes: &[u8], offset: usize) -> i16 {
     i16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
-/// Read a little-endian `u32` at `offset`.
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         bytes[offset],
@@ -498,6 +496,7 @@ mod simd {
 
         #[target_feature(enable = "avx2")]
         pub unsafe fn add_assign(dst: &mut [i16; HIDDEN], col: &[i16]) {
+            debug_assert_eq!(col.len(), HIDDEN);
             unsafe {
                 let mut i = 0;
                 while i < HIDDEN {
@@ -514,6 +513,7 @@ mod simd {
 
         #[target_feature(enable = "avx2")]
         pub unsafe fn sub_assign(dst: &mut [i16; HIDDEN], col: &[i16]) {
+            debug_assert_eq!(col.len(), HIDDEN);
             unsafe {
                 let mut i = 0;
                 while i < HIDDEN {
@@ -530,6 +530,7 @@ mod simd {
 
         #[target_feature(enable = "avx2")]
         pub unsafe fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
+            debug_assert_eq!(weights.len(), HIDDEN);
             unsafe {
                 let zero = _mm256_setzero_si256();
                 let limit = _mm256_set1_epi16(QA as i16);
@@ -558,6 +559,7 @@ mod simd {
 
         #[target_feature(enable = "avx512f,avx512bw")]
         pub unsafe fn add_assign(dst: &mut [i16; HIDDEN], col: &[i16]) {
+            debug_assert_eq!(col.len(), HIDDEN);
             unsafe {
                 let mut i = 0;
                 while i < HIDDEN {
@@ -571,6 +573,7 @@ mod simd {
 
         #[target_feature(enable = "avx512f,avx512bw")]
         pub unsafe fn sub_assign(dst: &mut [i16; HIDDEN], col: &[i16]) {
+            debug_assert_eq!(col.len(), HIDDEN);
             unsafe {
                 let mut i = 0;
                 while i < HIDDEN {
@@ -584,6 +587,7 @@ mod simd {
 
         #[target_feature(enable = "avx512f,avx512bw")]
         pub unsafe fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
+            debug_assert_eq!(weights.len(), HIDDEN);
             unsafe {
                 let zero = _mm512_setzero_si512();
                 let limit = _mm512_set1_epi16(QA as i16);

@@ -44,7 +44,9 @@
 
 use core::ops::{Deref, DerefMut};
 
-use crate::attacks::{attacks_bb, between, bishop_attacks, line, pawn_attacks, rook_attacks};
+use crate::attacks::{
+    attacks_bb, between, bishop_attacks, king_attacks, line, pawn_attacks, rook_attacks,
+};
 use crate::bitboard::Bitboard;
 use crate::board::{
     BLACK_KING_SIDE, BLACK_QUEEN_SIDE, Position, WHITE_KING_SIDE, WHITE_QUEEN_SIDE,
@@ -224,7 +226,7 @@ pub fn generate<const MODE: u8>(pos: &Position, list: &mut MoveList) {
     let checkers = pos.checkers();
 
     let occ_without_king = occ ^ king.bb();
-    let mut king_targets = crate::attacks::king_attacks(king) & !ours;
+    let mut king_targets = king_attacks(king) & !ours;
     if !tactical {
         king_targets &= !theirs;
     }

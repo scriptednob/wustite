@@ -46,7 +46,7 @@ const TEMPO: i32 = 10;
 /// PeSTO middlegame material values (cp).
 const MG_VALUE: [i32; 6] = [82, 337, 365, 477, 1025, 0];
 /// PeSTO endgame material values (cp), also reused by [`bare_king_eval`].
-const EG_VALUE: [i32; 6] = [94, 281, 297, 512, 936, 0];
+pub(crate) const EG_VALUE: [i32; 6] = [94, 281, 297, 512, 936, 0];
 
 /// PeSTO middlegame piece-square tables from white's view (rank 8 first).
 #[rustfmt::skip]
@@ -258,7 +258,7 @@ fn center_edge(pos: &Position, weak: Color) -> i32 {
 }
 
 /// Edge score for the weak king measured to the nearest corner of the bishop's colour,
-/// scaled to `0..=7`. `dark` selects the dark corners (a1 and h8) over the light ones (h1 and a8).
+/// scaled to `28..=56`. `dark` selects the dark corners (a1 and h8) over the light ones (h1 and a8).
 fn corner_edge(pos: &Position, weak: Color, dark: bool) -> i32 {
     let corners: [usize; 2] = if dark { [0, 63] } else { [7, 56] };
     let weak_king = pos.king_square(weak);
