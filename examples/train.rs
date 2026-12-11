@@ -1,9 +1,12 @@
 //! Pure-Rust NNUE trainer for Wustite's `(768 -> 128) x 2 -> 1` SCReLU network.
 //!
-//! Reads `fen;score;wdl` files produced by `examples/datagen.rs`, trains float
-//! weights with Adam (exponential learning-rate decay) against MSE on sigmoid
-//! targets blended by `--lambda`, and writes both a quantized `.nnue` network
-//! and a raw float checkpoint (`<out>.params`) after every epoch.
+//! Reads `fen;score;wdl` files produced by `examples/datagen.rs`. Scores are
+//! side-to-move centipawns; WDL values are `0` (loss), `1` (draw), or `2` (win)
+//! from that perspective. It trains float weights with Adam and exponentially
+//! decayed learning rate against MSE on sigmoid targets. `--lambda` weights
+//! the score target; `1 - --lambda` weights the game result.
+//! Each epoch writes a quantized `.nnue` network and a raw little-endian float
+//! checkpoint (`<out>.params`).
 //!
 //! At the end of training, prints the mean and worst-case centipawn difference
 //! between the float model and the quantized `i16` network on a validation sample.
@@ -22,120 +25,142 @@ use std::time::Instant;
 use wustite::Position;
 use wustite::nnue::{self, HIDDEN, INPUTS, QA, QB, SCALE};
 
-const MAX_PIECES: usize = 32;
+// A legal chess position contains at most 32 pieces.
+const MAX_POSITION_PIECES: usize = 32;
+// Retain only this many FENs for the quantized-vs-float report.
+const MAX_VALIDATION_FENS: usize = 3000;
 const WEIGHT_LIMIT: f32 = 1.98;
 const OUTPUT_WEIGHT_LIMIT: f32 = 127.0 / QB as f32;
+// Search scores are in centipawns; this scale sets the sigmoid's softness.
 const LABEL_SCALE: f32 = 400.0;
 
-/// Minimal XorShift64* RNG for weight init, train/val split, and epoch shuffles.
-struct Rng(u64);
+/// Deterministic XorShift64* stream for initialization, splitting, and shuffling.
+struct TrainingRng(u64);
 
-impl Rng {
-    fn new(seed: u64) -> Rng {
-        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+impl TrainingRng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
 
-    fn next(&mut self) -> u64 {
+    fn next_u64(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    fn unit(&mut self) -> f32 {
-        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    fn unit_f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
+    fn index_below(&mut self, upper_bound: usize) -> usize {
+        (self.next_u64() % upper_bound as u64) as usize
     }
 }
 
 /// Pre-extracted active feature indices for both perspectives plus the blended target.
 #[derive(Clone, Copy)]
 struct Sample {
-    us: [u16; MAX_PIECES],
-    them: [u16; MAX_PIECES],
-    count: u8,
+    side_to_move_features: [u16; MAX_POSITION_PIECES],
+    opponent_features: [u16; MAX_POSITION_PIECES],
+    feature_count: u8,
     target: f32,
 }
 
 /// Float network weights trained by Adam before quantizing into `WNNU` v1 format.
 #[derive(Clone)]
 struct Params {
-    w: Vec<f32>,
-    b: Vec<f32>,
-    ow: Vec<f32>,
-    ob: f32,
+    feature_weights: Vec<f32>,
+    feature_biases: Vec<f32>,
+    output_weights: Vec<f32>,
+    output_bias: f32,
 }
 
 impl Params {
-    fn zeros() -> Params {
-        Params {
-            w: vec![0.0; INPUTS * HIDDEN],
-            b: vec![0.0; HIDDEN],
-            ow: vec![0.0; 2 * HIDDEN],
-            ob: 0.0,
+    fn zeros() -> Self {
+        Self {
+            feature_weights: vec![0.0; INPUTS * HIDDEN],
+            feature_biases: vec![0.0; HIDDEN],
+            output_weights: vec![0.0; 2 * HIDDEN],
+            output_bias: 0.0,
         }
     }
 
-    fn random(rng: &mut Rng) -> Params {
-        let mut p = Params::zeros();
-        for w in p.w.iter_mut() {
-            *w = (rng.unit() * 2.0 - 1.0) * 0.1;
+    fn random(rng: &mut TrainingRng) -> Self {
+        let mut params = Self::zeros();
+        for weight in &mut params.feature_weights {
+            *weight = (rng.unit_f32() * 2.0 - 1.0) * 0.1;
         }
-        for b in p.b.iter_mut() {
-            *b = 0.1;
+        params.feature_biases.fill(0.1);
+        for weight in &mut params.output_weights {
+            *weight = (rng.unit_f32() * 2.0 - 1.0) * 0.1;
         }
-        for w in p.ow.iter_mut() {
-            *w = (rng.unit() * 2.0 - 1.0) * 0.1;
-        }
-        p
+        params
     }
 
-    /// Keep float weights inside the representable quantization range (especially `+-OUTPUT_WEIGHT_LIMIT`).
+    // Bound updates; output weights must also stay within the engine's SIMD-safe range.
     fn clamp(&mut self) {
-        for w in self.w.iter_mut().chain(self.b.iter_mut()) {
-            *w = w.clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
+        for weight in self
+            .feature_weights
+            .iter_mut()
+            .chain(self.feature_biases.iter_mut())
+        {
+            *weight = weight.clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
         }
-        for w in self.ow.iter_mut() {
-            *w = w.clamp(-OUTPUT_WEIGHT_LIMIT, OUTPUT_WEIGHT_LIMIT);
+        for weight in &mut self.output_weights {
+            *weight = weight.clamp(-OUTPUT_WEIGHT_LIMIT, OUTPUT_WEIGHT_LIMIT);
         }
     }
 
     /// Quantize float weights (`QA`, `QB`) and serialize them as a `WNNU` v1 `.nnue` file.
     fn to_bytes(&self) -> Vec<u8> {
-        let ft_weights: Vec<i16> = self
-            .w
+        let feature_weights_i16: Vec<i16> = self
+            .feature_weights
             .iter()
             .map(|w| (w * QA as f32).round().clamp(-32767.0, 32767.0) as i16)
             .collect();
-        let ft_bias: Vec<i16> = self
-            .b
+        let feature_biases_i16: Vec<i16> = self
+            .feature_biases
             .iter()
             .map(|w| (w * QA as f32).round().clamp(-32767.0, 32767.0) as i16)
             .collect();
-        let out_weights: Vec<i16> = self
-            .ow
+        let output_weights_i16: Vec<i16> = self
+            .output_weights
             .iter()
             .map(|w| (w * QB as f32).round().clamp(-127.0, 127.0) as i16)
             .collect();
-        let out_bias = (self.ob * (QA * QB) as f32).round() as i32;
-        nnue::serialize(&ft_weights, &ft_bias, &out_weights, out_bias)
+        let output_bias_i32 = (self.output_bias * (QA * QB) as f32).round() as i32;
+        nnue::serialize(
+            &feature_weights_i16,
+            &feature_biases_i16,
+            &output_weights_i16,
+            output_bias_i32,
+        )
     }
 
     /// Dump raw little-endian `f32` weights so training can be resumed with `--resume`.
     fn save_raw(&self, path: &str) -> std::io::Result<()> {
-        let mut bytes = Vec::with_capacity((self.w.len() + self.b.len() + self.ow.len() + 1) * 4);
-        for v in self.w.iter().chain(&self.b).chain(&self.ow) {
-            bytes.extend_from_slice(&v.to_le_bytes());
+        let mut bytes = Vec::with_capacity(
+            (self.feature_weights.len()
+                + self.feature_biases.len()
+                + self.output_weights.len()
+                + 1)
+                * 4,
+        );
+        for value in self
+            .feature_weights
+            .iter()
+            .chain(&self.feature_biases)
+            .chain(&self.output_weights)
+        {
+            bytes.extend_from_slice(&value.to_le_bytes());
         }
-        bytes.extend_from_slice(&self.ob.to_le_bytes());
+        bytes.extend_from_slice(&self.output_bias.to_le_bytes());
         fs::write(path, bytes)
     }
 
     /// Load a `.params` float checkpoint previously saved by [`Params::save_raw`].
-    fn load_raw(path: &str) -> Result<Params, String> {
+    fn load_raw(path: &str) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         let expected = (INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1) * 4;
         if bytes.len() != expected {
@@ -147,50 +172,55 @@ impl Params {
         let mut values = bytes
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-        let mut p = Params::zeros();
-        for v in p.w.iter_mut().chain(p.b.iter_mut()).chain(p.ow.iter_mut()) {
-            *v = values.next().unwrap_or(0.0);
+        let mut params = Self::zeros();
+        for weight in params
+            .feature_weights
+            .iter_mut()
+            .chain(params.feature_biases.iter_mut())
+            .chain(params.output_weights.iter_mut())
+        {
+            *weight = values.next().expect("checkpoint length was validated");
         }
-        p.ob = values.next().unwrap_or(0.0);
-        Ok(p)
+        params.output_bias = values.next().expect("checkpoint length was validated");
+        Ok(params)
     }
 }
 
 /// Accumulated gradients and MSE loss over a mini-batch shard.
 struct Grad {
-    w: Vec<f32>,
-    b: Vec<f32>,
-    ow: Vec<f32>,
-    ob: f32,
+    feature_weights: Vec<f32>,
+    feature_biases: Vec<f32>,
+    output_weights: Vec<f32>,
+    output_bias: f32,
     loss: f64,
-    count: usize,
+    sample_count: usize,
 }
 
 impl Grad {
-    fn zeros() -> Grad {
-        Grad {
-            w: vec![0.0; INPUTS * HIDDEN],
-            b: vec![0.0; HIDDEN],
-            ow: vec![0.0; 2 * HIDDEN],
-            ob: 0.0,
+    fn zeros() -> Self {
+        Self {
+            feature_weights: vec![0.0; INPUTS * HIDDEN],
+            feature_biases: vec![0.0; HIDDEN],
+            output_weights: vec![0.0; 2 * HIDDEN],
+            output_bias: 0.0,
             loss: 0.0,
-            count: 0,
+            sample_count: 0,
         }
     }
 
     fn merge(&mut self, other: &Grad) {
-        for (a, b) in self.w.iter_mut().zip(&other.w) {
-            *a += *b;
+        for (total, value) in self.feature_weights.iter_mut().zip(&other.feature_weights) {
+            *total += *value;
         }
-        for (a, b) in self.b.iter_mut().zip(&other.b) {
-            *a += *b;
+        for (total, value) in self.feature_biases.iter_mut().zip(&other.feature_biases) {
+            *total += *value;
         }
-        for (a, b) in self.ow.iter_mut().zip(&other.ow) {
-            *a += *b;
+        for (total, value) in self.output_weights.iter_mut().zip(&other.output_weights) {
+            *total += *value;
         }
-        self.ob += other.ob;
+        self.output_bias += other.output_bias;
         self.loss += other.loss;
-        self.count += other.count;
+        self.sample_count += other.sample_count;
     }
 }
 
@@ -198,80 +228,105 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn accumulate_side(params: &Params, features: &[u16], acc: &mut [f32; HIDDEN]) {
-    acc.copy_from_slice(&params.b);
+fn accumulate_features(params: &Params, features: &[u16], accumulator: &mut [f32; HIDDEN]) {
+    accumulator.copy_from_slice(&params.feature_biases);
     for &f in features {
-        let column = &params.w[f as usize * HIDDEN..(f as usize + 1) * HIDDEN];
-        for (a, w) in acc.iter_mut().zip(column) {
-            *a += *w;
+        let start = f as usize * HIDDEN;
+        let column = &params.feature_weights[start..start + HIDDEN];
+        for (sum, weight) in accumulator.iter_mut().zip(column) {
+            *sum += *weight;
         }
     }
 }
 
-/// Run a float forward pass for one position (returns raw logit before sigmoid).
+// Returns the raw logit; training applies the sigmoid when comparing to targets.
 fn forward(params: &Params, sample: &Sample) -> f32 {
-    let n = sample.count as usize;
-    let mut us = [0f32; HIDDEN];
-    let mut them = [0f32; HIDDEN];
-    accumulate_side(params, &sample.us[..n], &mut us);
-    accumulate_side(params, &sample.them[..n], &mut them);
-    let mut out = params.ob;
+    let feature_count = sample.feature_count as usize;
+    let mut side_to_move = [0f32; HIDDEN];
+    let mut opponent = [0f32; HIDDEN];
+    accumulate_features(
+        params,
+        &sample.side_to_move_features[..feature_count],
+        &mut side_to_move,
+    );
+    accumulate_features(
+        params,
+        &sample.opponent_features[..feature_count],
+        &mut opponent,
+    );
+    let mut output = params.output_bias;
     for h in 0..HIDDEN {
-        let a = us[h].clamp(0.0, 1.0);
-        let b = them[h].clamp(0.0, 1.0);
-        out += params.ow[h] * a * a + params.ow[HIDDEN + h] * b * b;
+        let own_activation = side_to_move[h].clamp(0.0, 1.0);
+        let opponent_activation = opponent[h].clamp(0.0, 1.0);
+        output += params.output_weights[h] * own_activation * own_activation
+            + params.output_weights[HIDDEN + h] * opponent_activation * opponent_activation;
     }
-    out
+    output
 }
 
 /// Compute MSE loss and accumulate analytical gradients for one sample.
 fn backward(params: &Params, sample: &Sample, grad: &mut Grad) {
-    let n = sample.count as usize;
-    let mut us = [0f32; HIDDEN];
-    let mut them = [0f32; HIDDEN];
-    accumulate_side(params, &sample.us[..n], &mut us);
-    accumulate_side(params, &sample.them[..n], &mut them);
+    let feature_count = sample.feature_count as usize;
+    let mut side_to_move = [0f32; HIDDEN];
+    let mut opponent = [0f32; HIDDEN];
+    accumulate_features(
+        params,
+        &sample.side_to_move_features[..feature_count],
+        &mut side_to_move,
+    );
+    accumulate_features(
+        params,
+        &sample.opponent_features[..feature_count],
+        &mut opponent,
+    );
 
-    let mut out = params.ob;
+    let mut output = params.output_bias;
     for h in 0..HIDDEN {
-        let a = us[h].clamp(0.0, 1.0);
-        let b = them[h].clamp(0.0, 1.0);
-        out += params.ow[h] * a * a + params.ow[HIDDEN + h] * b * b;
+        let own_activation = side_to_move[h].clamp(0.0, 1.0);
+        let opponent_activation = opponent[h].clamp(0.0, 1.0);
+        output += params.output_weights[h] * own_activation * own_activation
+            + params.output_weights[HIDDEN + h] * opponent_activation * opponent_activation;
     }
-    let p = sigmoid(out);
-    let error = p - sample.target;
+    let prediction = sigmoid(output);
+    let error = prediction - sample.target;
     grad.loss += (error * error) as f64;
-    grad.count += 1;
-    let g = 2.0 * error * p * (1.0 - p);
-    grad.ob += g;
+    grad.sample_count += 1;
+    let output_gradient = 2.0 * error * prediction * (1.0 - prediction);
+    grad.output_bias += output_gradient;
 
-    let mut d_us = [0f32; HIDDEN];
-    let mut d_them = [0f32; HIDDEN];
+    let mut side_to_move_gradient = [0f32; HIDDEN];
+    let mut opponent_gradient = [0f32; HIDDEN];
     for h in 0..HIDDEN {
-        let au = us[h].clamp(0.0, 1.0);
-        let at = them[h].clamp(0.0, 1.0);
-        grad.ow[h] += g * au * au;
-        grad.ow[HIDDEN + h] += g * at * at;
-        if us[h] > 0.0 && us[h] < 1.0 {
-            d_us[h] = g * params.ow[h] * 2.0 * au;
+        let own_activation = side_to_move[h].clamp(0.0, 1.0);
+        let opponent_activation = opponent[h].clamp(0.0, 1.0);
+        grad.output_weights[h] += output_gradient * own_activation * own_activation;
+        grad.output_weights[HIDDEN + h] +=
+            output_gradient * opponent_activation * opponent_activation;
+        if side_to_move[h] > 0.0 && side_to_move[h] < 1.0 {
+            side_to_move_gradient[h] =
+                output_gradient * params.output_weights[h] * 2.0 * own_activation;
         }
-        if them[h] > 0.0 && them[h] < 1.0 {
-            d_them[h] = g * params.ow[HIDDEN + h] * 2.0 * at;
+        if opponent[h] > 0.0 && opponent[h] < 1.0 {
+            opponent_gradient[h] =
+                output_gradient * params.output_weights[HIDDEN + h] * 2.0 * opponent_activation;
         }
     }
     for h in 0..HIDDEN {
-        grad.b[h] += d_us[h] + d_them[h];
+        grad.feature_biases[h] += side_to_move_gradient[h] + opponent_gradient[h];
     }
-    for &f in &sample.us[..n] {
-        let column = &mut grad.w[f as usize * HIDDEN..(f as usize + 1) * HIDDEN];
-        for (c, d) in column.iter_mut().zip(&d_us) {
-            *c += *d;
+    for &feature in &sample.side_to_move_features[..feature_count] {
+        let start = feature as usize * HIDDEN;
+        let column = &mut grad.feature_weights[start..start + HIDDEN];
+        for (weight_gradient, activation_gradient) in column.iter_mut().zip(&side_to_move_gradient)
+        {
+            *weight_gradient += *activation_gradient;
         }
     }
-    for &f in &sample.them[..n] {
-        let column = &mut grad.w[f as usize * HIDDEN..(f as usize + 1) * HIDDEN];
-        for (c, d) in column.iter_mut().zip(&d_them) {
-            *c += *d;
+    for &feature in &sample.opponent_features[..feature_count] {
+        let start = feature as usize * HIDDEN;
+        let column = &mut grad.feature_weights[start..start + HIDDEN];
+        for (weight_gradient, activation_gradient) in column.iter_mut().zip(&opponent_gradient) {
+            *weight_gradient += *activation_gradient;
         }
     }
 }
@@ -284,196 +339,226 @@ struct Adam {
 }
 
 impl Adam {
-    fn new() -> Adam {
-        Adam {
+    fn new() -> Self {
+        Self {
             m: Params::zeros(),
             v: Params::zeros(),
             step: 0,
         }
     }
 
-    fn apply(&mut self, params: &mut Params, grad: &Grad, lr: f32, scale: f32) {
+    fn apply(&mut self, params: &mut Params, grad: &Grad, learning_rate: f32, gradient_scale: f32) {
         const BETA1: f32 = 0.9;
         const BETA2: f32 = 0.999;
         const EPS: f32 = 1e-8;
         self.step += 1;
         let c1 = 1.0 - BETA1.powi(self.step);
         let c2 = 1.0 - BETA2.powi(self.step);
-        let step = |p: &mut f32, g: f32, m: &mut f32, v: &mut f32| {
-            let g = g * scale;
-            *m = BETA1 * *m + (1.0 - BETA1) * g;
-            *v = BETA2 * *v + (1.0 - BETA2) * g * g;
-            *p -= lr * (*m / c1) / ((*v / c2).sqrt() + EPS);
+        let update_parameter = |parameter: &mut f32,
+                                gradient: f32,
+                                first_moment: &mut f32,
+                                second_moment: &mut f32| {
+            let gradient = gradient * gradient_scale;
+            *first_moment = BETA1 * *first_moment + (1.0 - BETA1) * gradient;
+            *second_moment = BETA2 * *second_moment + (1.0 - BETA2) * gradient * gradient;
+            *parameter -=
+                learning_rate * (*first_moment / c1) / ((*second_moment / c2).sqrt() + EPS);
         };
-        for i in 0..params.w.len() {
-            step(
-                &mut params.w[i],
-                grad.w[i],
-                &mut self.m.w[i],
-                &mut self.v.w[i],
+        for index in 0..params.feature_weights.len() {
+            update_parameter(
+                &mut params.feature_weights[index],
+                grad.feature_weights[index],
+                &mut self.m.feature_weights[index],
+                &mut self.v.feature_weights[index],
             );
         }
-        for i in 0..params.b.len() {
-            step(
-                &mut params.b[i],
-                grad.b[i],
-                &mut self.m.b[i],
-                &mut self.v.b[i],
+        for index in 0..params.feature_biases.len() {
+            update_parameter(
+                &mut params.feature_biases[index],
+                grad.feature_biases[index],
+                &mut self.m.feature_biases[index],
+                &mut self.v.feature_biases[index],
             );
         }
-        for i in 0..params.ow.len() {
-            step(
-                &mut params.ow[i],
-                grad.ow[i],
-                &mut self.m.ow[i],
-                &mut self.v.ow[i],
+        for index in 0..params.output_weights.len() {
+            update_parameter(
+                &mut params.output_weights[index],
+                grad.output_weights[index],
+                &mut self.m.output_weights[index],
+                &mut self.v.output_weights[index],
             );
         }
-        step(&mut params.ob, grad.ob, &mut self.m.ob, &mut self.v.ob);
+        update_parameter(
+            &mut params.output_bias,
+            grad.output_bias,
+            &mut self.m.output_bias,
+            &mut self.v.output_bias,
+        );
         params.clamp();
     }
 }
 
-/// Extract active NNUE feature indices from `pos` for both perspectives.
-fn build_sample(pos: &Position, target: f32) -> Sample {
-    let stm = pos.side_to_move();
+fn build_sample(position: &Position, target: f32) -> Sample {
+    let side_to_move = position.side_to_move();
     let mut sample = Sample {
-        us: [0; MAX_PIECES],
-        them: [0; MAX_PIECES],
-        count: 0,
+        side_to_move_features: [0; MAX_POSITION_PIECES],
+        opponent_features: [0; MAX_POSITION_PIECES],
+        feature_count: 0,
         target,
     };
-    let mut n = 0;
-    for sq in pos.occupied() {
-        if let Some(piece) = pos.piece_on(sq) {
-            if n < MAX_PIECES {
-                sample.us[n] = nnue::feature_index(stm, piece, sq) as u16;
-                sample.them[n] = nnue::feature_index(stm.flip(), piece, sq) as u16;
-                n += 1;
+    let mut feature_count = 0;
+    for square in position.occupied() {
+        if let Some(piece) = position.piece_on(square) {
+            if feature_count < MAX_POSITION_PIECES {
+                sample.side_to_move_features[feature_count] =
+                    nnue::feature_index(side_to_move, piece, square) as u16;
+                sample.opponent_features[feature_count] =
+                    nnue::feature_index(side_to_move.flip(), piece, square) as u16;
+                feature_count += 1;
             }
         }
     }
-    sample.count = n as u8;
+    sample.feature_count = feature_count as u8;
     sample
 }
 
 struct Line<'a> {
     fen: &'a str,
-    score: f32,
-    wdl: f32,
+    score_cp: f32,
+    wdl_target: f32,
 }
 
-/// Parse one `fen;score;wdl` line, normalizing `wdl` (`0/1/2`) to `0.0/0.5/1.0`.
 fn parse_line(line: &str) -> Option<Line<'_>> {
     let mut parts = line.split(';');
     let fen = parts.next()?;
-    let score: f32 = parts.next()?.trim().parse().ok()?;
-    let wdl: f32 = parts.next()?.trim().parse::<f32>().ok()? / 2.0;
-    Some(Line { fen, score, wdl })
+    let score_cp: f32 = parts.next()?.trim().parse().ok()?;
+    // Convert datagen's 0/1/2 labels to loss/draw/win targets in 0.0..=1.0.
+    let wdl_target: f32 = parts.next()?.trim().parse::<f32>().ok()? / 2.0;
+    Some(Line {
+        fen,
+        score_cp,
+        wdl_target,
+    })
 }
 
-/// Blend search-score sigmoid (`lambda`) with game outcome (`1 - lambda`).
-fn target_of(line: &Line, lambda: f32) -> f32 {
-    lambda * sigmoid(line.score / LABEL_SCALE) + (1.0 - lambda) * line.wdl
+fn target_from_line(line: &Line, score_weight: f32) -> f32 {
+    score_weight * sigmoid(line.score_cp / LABEL_SCALE) + (1.0 - score_weight) * line.wdl_target
 }
 
 struct Settings {
-    data: Vec<String>,
-    out: String,
+    data_paths: Vec<String>,
+    output_path: String,
     epochs: usize,
-    batch: usize,
-    lr: f32,
-    lr_final: f32,
-    lambda: f32,
-    threads: usize,
+    batch_size: usize,
+    learning_rate: f32,
+    final_learning_rate: f32,
+    score_weight: f32,
+    thread_count: usize,
     seed: u64,
-    limit: usize,
-    validation: f32,
-    resume: Option<String>,
+    position_limit: usize,
+    validation_fraction: f32,
+    resume_path: Option<String>,
 }
 
-/// Parse CLI flags (`--data`, `--out`, `--epochs`, `--batch`, `--lr`, `--lr-final`, `--lambda`, `--threads`, `--seed`, `--limit`, `--validation`, `--resume`).
 fn parse_settings() -> Result<Settings, String> {
-    let mut s = Settings {
-        data: Vec::new(),
-        out: String::from("net.nnue"),
+    let mut settings = Settings {
+        data_paths: Vec::new(),
+        output_path: String::from("net.nnue"),
         epochs: 150,
-        batch: 16384,
-        lr: 0.008,
-        lr_final: 0.0001,
-        lambda: 1.0,
-        threads: 2,
+        batch_size: 16384,
+        learning_rate: 0.008,
+        final_learning_rate: 0.0001,
+        score_weight: 1.0,
+        thread_count: 2,
         seed: 1,
-        limit: usize::MAX,
-        validation: 0.02,
-        resume: None,
+        position_limit: usize::MAX,
+        validation_fraction: 0.02,
+        resume_path: None,
     };
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
+    let mut args = env::args().skip(1);
+    while let Some(option) = args.next() {
         let value = args
-            .get(i + 1)
-            .ok_or_else(|| format!("missing value for {}", args[i]))?;
-        match args[i].as_str() {
-            "--data" => s.data = value.split(',').map(str::to_string).collect(),
-            "--out" => s.out = value.clone(),
-            "--epochs" => s.epochs = value.parse().map_err(|_| "bad --epochs")?,
-            "--batch" => s.batch = value.parse().map_err(|_| "bad --batch")?,
-            "--lr" => s.lr = value.parse().map_err(|_| "bad --lr")?,
-            "--lr-final" => s.lr_final = value.parse().map_err(|_| "bad --lr-final")?,
-            "--lambda" => s.lambda = value.parse().map_err(|_| "bad --lambda")?,
-            "--threads" => s.threads = value.parse().map_err(|_| "bad --threads")?,
-            "--seed" => s.seed = value.parse().map_err(|_| "bad --seed")?,
-            "--limit" => s.limit = value.parse().map_err(|_| "bad --limit")?,
-            "--validation" => s.validation = value.parse().map_err(|_| "bad --validation")?,
-            "--resume" => s.resume = Some(value.clone()),
-            other => return Err(format!("unknown option {other}")),
+            .next()
+            .ok_or_else(|| format!("missing value for {option}"))?;
+        match option.as_str() {
+            "--data" => settings.data_paths = value.split(',').map(str::to_string).collect(),
+            "--out" => settings.output_path = value,
+            "--epochs" => settings.epochs = value.parse().map_err(|_| "bad --epochs")?,
+            "--batch" => settings.batch_size = value.parse().map_err(|_| "bad --batch")?,
+            "--lr" => settings.learning_rate = value.parse().map_err(|_| "bad --lr")?,
+            "--lr-final" => {
+                settings.final_learning_rate = value.parse().map_err(|_| "bad --lr-final")?
+            }
+            "--lambda" => settings.score_weight = value.parse().map_err(|_| "bad --lambda")?,
+            "--threads" => settings.thread_count = value.parse().map_err(|_| "bad --threads")?,
+            "--seed" => settings.seed = value.parse().map_err(|_| "bad --seed")?,
+            "--limit" => settings.position_limit = value.parse().map_err(|_| "bad --limit")?,
+            "--validation" => {
+                settings.validation_fraction = value.parse().map_err(|_| "bad --validation")?
+            }
+            "--resume" => settings.resume_path = Some(value),
+            _ => return Err(format!("unknown option {option}")),
         }
-        i += 2;
     }
-    if s.data.is_empty() {
+    if settings.data_paths.is_empty() {
         return Err(String::from("--data is required"));
     }
-    s.threads = s.threads.max(1);
-    s.batch = s.batch.max(1);
-    Ok(s)
+    if settings.epochs == 0 {
+        return Err(String::from("--epochs must be at least 1"));
+    }
+    if !(0.0..=1.0).contains(&settings.score_weight) {
+        return Err(String::from("--lambda must be between 0 and 1"));
+    }
+    if !(0.0..=1.0).contains(&settings.validation_fraction) {
+        return Err(String::from("--validation must be between 0 and 1"));
+    }
+    if !settings.learning_rate.is_finite() || settings.learning_rate <= 0.0 {
+        return Err(String::from("--lr must be finite and greater than 0"));
+    }
+    if !settings.final_learning_rate.is_finite() || settings.final_learning_rate < 0.0 {
+        return Err(String::from("--lr-final must be finite and non-negative"));
+    }
+    settings.thread_count = settings.thread_count.max(1);
+    settings.batch_size = settings.batch_size.max(1);
+    Ok(settings)
 }
 
-/// Compute mean squared error across `samples` in parallel.
-fn evaluate_set(params: &Params, samples: &[Sample], threads: usize) -> f64 {
+fn evaluate_set(params: &Params, samples: &[Sample], thread_count: usize) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
-    let chunk = samples.len().div_ceil(threads);
+    let samples_per_worker = samples.len().div_ceil(thread_count);
     let total: f64 = std::thread::scope(|scope| {
         let handles: Vec<_> = samples
-            .chunks(chunk)
+            .chunks(samples_per_worker)
             .map(|part| {
                 scope.spawn(move || {
                     let mut sum = 0.0f64;
-                    for s in part {
-                        let e = sigmoid(forward(params, s)) - s.target;
-                        sum += (e * e) as f64;
+                    for sample in part {
+                        let error = sigmoid(forward(params, sample)) - sample.target;
+                        sum += (error * error) as f64;
                     }
                     sum
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or(0.0)).sum()
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("evaluation worker panicked"))
+            .sum()
     });
     total / samples.len() as f64
 }
 
-/// Compare quantized integer inference against the float model on held-out validation FENs.
-fn quantization_report(params: &Params, fens: &[(String, f32)]) {
+fn quantization_report(params: &Params, validation_fens: &[String]) {
     let Ok(net) = nnue::Network::from_bytes(&params.to_bytes()) else {
         eprintln!("exported network failed to load");
         return;
     };
-    let mut diff_sum = 0.0f64;
-    let mut worst = 0.0f64;
-    let mut counted = 0usize;
-    for (fen, _) in fens {
+    let mut total_absolute_difference_cp = 0.0f64;
+    let mut worst_difference_cp = 0.0f64;
+    let mut compared_positions = 0usize;
+    for fen in validation_fens {
         let Ok(pos) = Position::from_fen(fen) else {
             continue;
         };
@@ -483,15 +568,15 @@ fn quantization_report(params: &Params, fens: &[(String, f32)]) {
         nnue::refresh(&net, &mut acc, &pos);
         let int_cp = nnue::evaluate(&net, &acc, pos.side_to_move()) as f64;
         let diff = (float_cp - int_cp).abs();
-        diff_sum += diff;
-        worst = worst.max(diff);
-        counted += 1;
+        total_absolute_difference_cp += diff;
+        worst_difference_cp = worst_difference_cp.max(diff);
+        compared_positions += 1;
     }
-    if counted > 0 {
+    if compared_positions > 0 {
         eprintln!(
-            "quantization: mean |float - int| = {:.2} cp, worst {:.1} cp over {counted} positions",
-            diff_sum / counted as f64,
-            worst
+            "quantization: mean |float - int| = {:.2} cp, worst {:.1} cp over {compared_positions} positions",
+            total_absolute_difference_cp / compared_positions as f64,
+            worst_difference_cp
         );
     }
 }
@@ -510,7 +595,7 @@ fn main() -> ExitCode {
 
     let started = Instant::now();
     let mut texts = Vec::new();
-    for path in &settings.data {
+    for path in &settings.data_paths {
         match fs::read_to_string(path) {
             Ok(text) => texts.push(text),
             Err(error) => {
@@ -520,13 +605,13 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut validation_fens: Vec<(String, f32)> = Vec::new();
-    let mut rng = Rng::new(settings.seed);
+    let mut validation_fens: Vec<String> = Vec::new();
+    let mut rng = TrainingRng::new(settings.seed);
     let mut train: Vec<Sample> = Vec::new();
     let mut validation: Vec<Sample> = Vec::new();
     'outer: for text in &texts {
         for raw in text.lines() {
-            if train.len() + validation.len() >= settings.limit {
+            if train.len() + validation.len() >= settings.position_limit {
                 break 'outer;
             }
             let Some(line) = parse_line(raw) else {
@@ -535,10 +620,10 @@ fn main() -> ExitCode {
             let Ok(pos) = Position::from_fen(line.fen) else {
                 continue;
             };
-            let sample = build_sample(&pos, target_of(&line, settings.lambda));
-            if rng.unit() < settings.validation {
-                if validation_fens.len() < 3000 {
-                    validation_fens.push((line.fen.to_string(), sample.target));
+            let sample = build_sample(&pos, target_from_line(&line, settings.score_weight));
+            if rng.unit_f32() < settings.validation_fraction {
+                if validation_fens.len() < MAX_VALIDATION_FENS {
+                    validation_fens.push(line.fen.to_string());
                 }
                 validation.push(sample);
             } else {
@@ -558,7 +643,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut params = match &settings.resume {
+    let mut params = match &settings.resume_path {
         Some(path) => match Params::load_raw(path) {
             Ok(p) => p,
             Err(message) => {
@@ -569,7 +654,7 @@ fn main() -> ExitCode {
         None => Params::random(&mut rng),
     };
     let mut adam = Adam::new();
-    let raw_path = format!("{}.params", settings.out);
+    let raw_path = format!("{}.params", settings.output_path);
 
     let mut order: Vec<usize> = (0..train.len()).collect();
     for epoch in 0..settings.epochs {
@@ -578,57 +663,61 @@ fn main() -> ExitCode {
         } else {
             0.0
         };
-        let lr = settings.lr * (settings.lr_final / settings.lr).powf(progress);
+        let learning_rate = settings.learning_rate
+            * (settings.final_learning_rate / settings.learning_rate).powf(progress);
 
-        for i in (1..order.len()).rev() {
-            let j = rng.below(i + 1);
-            order.swap(i, j);
+        for index in (1..order.len()).rev() {
+            let swap_index = rng.index_below(index + 1);
+            order.swap(index, swap_index);
         }
 
         let mut epoch_loss = 0.0f64;
         let mut epoch_count = 0usize;
-        for batch in order.chunks(settings.batch) {
-            let chunk = batch.len().div_ceil(settings.threads);
+        for batch in order.chunks(settings.batch_size) {
+            let chunk_size = batch.len().div_ceil(settings.thread_count);
             let mut total = Grad::zeros();
-            let current = &params;
-            let train_ref = &train;
+            let current_params = &params;
+            let training_samples = &train;
             let grads: Vec<Grad> = std::thread::scope(|scope| {
                 let handles: Vec<_> = batch
-                    .chunks(chunk)
+                    .chunks(chunk_size)
                     .map(|part| {
                         scope.spawn(move || {
                             let mut grad = Grad::zeros();
                             for &index in part {
-                                backward(current, &train_ref[index], &mut grad);
+                                backward(current_params, &training_samples[index], &mut grad);
                             }
                             grad
                         })
                     })
                     .collect();
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("gradient worker panicked"))
+                    .collect()
             });
             for grad in &grads {
                 total.merge(grad);
             }
             epoch_loss += total.loss;
-            epoch_count += total.count;
-            let scale = 1.0 / total.count.max(1) as f32;
-            adam.apply(&mut params, &total, lr, scale);
+            epoch_count += total.sample_count;
+            let gradient_scale = 1.0 / total.sample_count.max(1) as f32;
+            adam.apply(&mut params, &total, learning_rate, gradient_scale);
         }
 
-        let val_loss = evaluate_set(&params, &validation, settings.threads);
+        let validation_loss = evaluate_set(&params, &validation, settings.thread_count);
         eprintln!(
             "epoch {:>3}/{} lr {:.6} train {:.6} validation {:.6} ({:.0}s)",
             epoch + 1,
             settings.epochs,
-            lr,
+            learning_rate,
             epoch_loss / epoch_count.max(1) as f64,
-            val_loss,
+            validation_loss,
             started.elapsed().as_secs_f64()
         );
 
-        if let Err(error) = fs::write(&settings.out, params.to_bytes()) {
-            eprintln!("cannot write {}: {error}", settings.out);
+        if let Err(error) = fs::write(&settings.output_path, params.to_bytes()) {
+            eprintln!("cannot write {}: {error}", settings.output_path);
             return ExitCode::from(2);
         }
         if let Err(error) = params.save_raw(&raw_path) {
@@ -637,7 +726,7 @@ fn main() -> ExitCode {
     }
 
     quantization_report(&params, &validation_fens);
-    eprintln!("wrote {}", settings.out);
+    eprintln!("wrote {}", settings.output_path);
     ExitCode::SUCCESS
 }
 
@@ -646,10 +735,10 @@ mod tests {
     use super::*;
 
     fn small_params(seed: u64) -> Params {
-        let mut rng = Rng::new(seed);
+        let mut rng = TrainingRng::new(seed);
         let mut p = Params::random(&mut rng);
-        for w in p.w.iter_mut() {
-            *w *= 3.0;
+        for weight in &mut p.feature_weights {
+            *weight *= 3.0;
         }
         p.clamp();
         p
@@ -674,7 +763,7 @@ mod tests {
         let eps = 1e-3f32;
         let mut checked = 0;
         let mut worst = 0.0f64;
-        let touched: Vec<usize> = sample.us[..sample.count as usize]
+        let touched: Vec<usize> = sample.side_to_move_features[..sample.feature_count as usize]
             .iter()
             .map(|&f| f as usize * HIDDEN)
             .collect();
@@ -682,10 +771,10 @@ mod tests {
             for h in (0..HIDDEN).step_by(11) {
                 let mut plus = params.clone();
                 let mut minus = params.clone();
-                plus.w[base + h] += eps;
-                minus.w[base + h] -= eps;
+                plus.feature_weights[base + h] += eps;
+                minus.feature_weights[base + h] -= eps;
                 let numeric = (loss(&plus) - loss(&minus)) / (2.0 * eps as f64);
-                let analytic = grad.w[base + h] as f64;
+                let analytic = grad.feature_weights[base + h] as f64;
                 worst = worst.max((numeric - analytic).abs());
                 checked += 1;
             }
@@ -693,18 +782,18 @@ mod tests {
         for h in (0..2 * HIDDEN).step_by(17) {
             let mut plus = params.clone();
             let mut minus = params.clone();
-            plus.ow[h] += eps;
-            minus.ow[h] -= eps;
+            plus.output_weights[h] += eps;
+            minus.output_weights[h] -= eps;
             let numeric = (loss(&plus) - loss(&minus)) / (2.0 * eps as f64);
-            worst = worst.max((numeric - grad.ow[h] as f64).abs());
+            worst = worst.max((numeric - grad.output_weights[h] as f64).abs());
             checked += 1;
         }
         let mut plus = params.clone();
         let mut minus = params.clone();
-        plus.ob += eps;
-        minus.ob -= eps;
+        plus.output_bias += eps;
+        minus.output_bias -= eps;
         let numeric = (loss(&plus) - loss(&minus)) / (2.0 * eps as f64);
-        worst = worst.max((numeric - grad.ob as f64).abs());
+        worst = worst.max((numeric - grad.output_bias as f64).abs());
         assert!(checked > 20);
         assert!(worst < 2e-3, "worst gradient difference {worst}");
     }
@@ -712,13 +801,17 @@ mod tests {
     #[test]
     fn exported_network_matches_the_float_model() {
         let mut params = small_params(9);
-        for w in params.w.iter_mut().chain(params.b.iter_mut()) {
-            *w = (*w * QA as f32).round() / QA as f32;
+        for weight in params
+            .feature_weights
+            .iter_mut()
+            .chain(params.feature_biases.iter_mut())
+        {
+            *weight = (*weight * QA as f32).round() / QA as f32;
         }
-        for w in params.ow.iter_mut() {
-            *w = (*w * QB as f32).round() / QB as f32;
+        for weight in &mut params.output_weights {
+            *weight = (*weight * QB as f32).round() / QB as f32;
         }
-        params.ob = (params.ob * (QA * QB) as f32).round() / (QA * QB) as f32;
+        params.output_bias = (params.output_bias * (QA * QB) as f32).round() / (QA * QB) as f32;
         let net = nnue::Network::from_bytes(&params.to_bytes()).expect("export loads");
         let fens = [
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -749,7 +842,7 @@ mod tests {
             ("3qk3/8/8/8/8/8/8/4K3 w - - 0 1", 0.05),
         ];
         let samples: Vec<Sample> = fens.iter().map(|(f, t)| sample_for(f, *t)).collect();
-        let mut rng = Rng::new(3);
+        let mut rng = TrainingRng::new(3);
         let mut params = Params::random(&mut rng);
         let mut adam = Adam::new();
         let before = evaluate_set(&params, &samples, 1);
