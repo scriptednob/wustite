@@ -2,6 +2,7 @@
 //!
 //! Walks 3-ply move trees across the perft suite and random positions, verifying
 //! `Position::is_consistent`, king safety, and `GEN_TACTICAL + GEN_QUIET == GEN_ALL`.
+//! Run with `cargo test --test invariants`.
 
 use wustite::movegen::{GEN_ALL, GEN_QUIET, GEN_TACTICAL, MoveList, generate, parse_move};
 use wustite::perft::SUITE;
@@ -9,57 +10,61 @@ use wustite::{Move, Position};
 
 const RANDOM_POSITIONS: &str = include_str!("data/random_positions.txt");
 
-fn all_fens() -> Vec<&'static str> {
-    let mut fens: Vec<&'static str> = SUITE.iter().map(|c| c.fen).collect();
-    fens.extend(
+fn test_fens() -> Vec<&'static str> {
+    let mut positions: Vec<&'static str> = SUITE.iter().map(|case| case.fen).collect();
+    positions.extend(
         RANDOM_POSITIONS
             .lines()
             .take(120)
-            .filter_map(|l| l.split(';').next()),
+            .filter_map(|line| line.split(';').next()),
     );
-    fens
+    positions
 }
 
-fn walk(pos: &Position, depth: u32) {
+fn check_move_tree(position: &Position, remaining_plies: u32) {
     assert!(
-        pos.is_consistent(),
+        position.is_consistent(),
         "inconsistent position {}",
-        pos.to_fen()
+        position.to_fen()
     );
 
     let mut all = MoveList::new();
     let mut tactical = MoveList::new();
     let mut quiet = MoveList::new();
-    generate::<GEN_ALL>(pos, &mut all);
-    generate::<GEN_TACTICAL>(pos, &mut tactical);
-    generate::<GEN_QUIET>(pos, &mut quiet);
+    generate::<GEN_ALL>(position, &mut all);
+    generate::<GEN_TACTICAL>(position, &mut tactical);
+    generate::<GEN_QUIET>(position, &mut quiet);
 
-    let mut staged: Vec<Move> = tactical.iter().chain(quiet.iter()).copied().collect();
-    let mut expected: Vec<Move> = all.iter().copied().collect();
-    staged.sort_by_key(|m| m.raw());
-    expected.sort_by_key(|m| m.raw());
+    let mut staged_moves: Vec<Move> = tactical.iter().chain(quiet.iter()).copied().collect();
+    let mut all_moves: Vec<Move> = all.iter().copied().collect();
+    staged_moves.sort_by_key(|chess_move| chess_move.raw());
+    all_moves.sort_by_key(|chess_move| chess_move.raw());
     assert_eq!(
-        staged,
-        expected,
+        staged_moves,
+        all_moves,
         "staged generation differs from full generation in {}",
-        pos.to_fen()
+        position.to_fen()
     );
 
-    for &mv in all.iter() {
-        let next = pos.make_move(mv);
-        let mover = pos.side_to_move();
+    for &chess_move in all.iter() {
+        let child_position = position.make_move(chess_move);
+        let side_to_move = position.side_to_move();
         assert!(
-            !next.attacked_by(next.king_square(mover), !mover, next.occupied()),
-            "{mv} leaves the king in check in {}",
-            pos.to_fen()
+            !child_position.attacked_by(
+                child_position.king_square(side_to_move),
+                !side_to_move,
+                child_position.occupied()
+            ),
+            "{chess_move} leaves the king in check in {}",
+            position.to_fen()
         );
-        if depth > 1 {
-            walk(&next, depth - 1);
+        if remaining_plies > 1 {
+            check_move_tree(&child_position, remaining_plies - 1);
         } else {
             assert!(
-                next.is_consistent(),
-                "{mv} corrupts the position {}",
-                pos.to_fen()
+                child_position.is_consistent(),
+                "{chess_move} corrupts the position {}",
+                position.to_fen()
             );
         }
     }
@@ -67,19 +72,19 @@ fn walk(pos: &Position, depth: u32) {
 
 #[test]
 fn move_trees_stay_consistent() {
-    for fen in all_fens() {
-        let pos = Position::from_fen(fen).expect("fen");
-        walk(&pos, 3);
+    for fen in test_fens() {
+        let position = Position::from_fen(fen).expect("fen");
+        check_move_tree(&position, 3);
     }
 }
 
 #[test]
 fn fen_round_trip_preserves_position() {
-    for fen in all_fens() {
-        let pos = Position::from_fen(fen).expect("fen");
-        let again = Position::from_fen(&pos.to_fen()).expect("regenerated fen");
-        assert_eq!(pos, again, "{fen}");
-        assert_eq!(pos.hash(), again.hash());
+    for fen in test_fens() {
+        let position = Position::from_fen(fen).expect("fen");
+        let round_trip = Position::from_fen(&position.to_fen()).expect("regenerated fen");
+        assert_eq!(position, round_trip, "{fen}");
+        assert_eq!(position.hash(), round_trip.hash());
     }
     assert_eq!(
         Position::startpos().to_fen(),
@@ -89,29 +94,30 @@ fn fen_round_trip_preserves_position() {
 
 #[test]
 fn transpositions_share_a_hash() {
-    let start = Position::startpos();
-    let play = |pos: &Position, moves: &[&str]| {
-        let mut current = *pos;
-        for text in moves {
-            let mv = parse_move(&current, text).unwrap_or_else(|| panic!("illegal {text}"));
-            current = current.make_move(mv);
+    let start_position = Position::startpos();
+    let play_line = |position: &Position, moves: &[&str]| {
+        let mut current_position = *position;
+        for uci_move in moves {
+            let chess_move = parse_move(&current_position, uci_move)
+                .unwrap_or_else(|| panic!("illegal {uci_move}"));
+            current_position = current_position.make_move(chess_move);
         }
-        current
+        current_position
     };
-    let a = play(&start, &["g1f3", "g8f6", "b1c3", "b8c6"]);
-    let b = play(&start, &["b1c3", "b8c6", "g1f3", "g8f6"]);
-    assert_eq!(a.hash(), b.hash());
-    assert_eq!(a.hash(), a.compute_hash());
-    assert_ne!(a.hash(), start.hash());
+    let first_order = play_line(&start_position, &["g1f3", "g8f6", "b1c3", "b8c6"]);
+    let second_order = play_line(&start_position, &["b1c3", "b8c6", "g1f3", "g8f6"]);
+    assert_eq!(first_order.hash(), second_order.hash());
+    assert_eq!(first_order.hash(), first_order.compute_hash());
+    assert_ne!(first_order.hash(), start_position.hash());
 }
 
 #[test]
 fn null_move_updates_hash_and_side() {
-    let pos = Position::startpos();
-    let after = pos.make_null_move();
-    assert_eq!(after.side_to_move(), !pos.side_to_move());
-    assert_eq!(after.hash(), after.compute_hash());
-    assert_eq!(after.make_null_move().hash(), pos.hash());
+    let position = Position::startpos();
+    let after_null = position.make_null_move();
+    assert_eq!(after_null.side_to_move(), !position.side_to_move());
+    assert_eq!(after_null.hash(), after_null.compute_hash());
+    assert_eq!(after_null.make_null_move().hash(), position.hash());
 }
 
 #[test]

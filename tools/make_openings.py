@@ -1,75 +1,122 @@
-"""Build a text file of balanced opening FENs for match testing.
-
-Walks 6 or 8 random legal plies from the starting position, skips finished
-games and duplicate transpositions, and keeps positions whose depth-7 search
-score stays within +/-100 cp.
+"""Build balanced opening FENs for engine match testing.
 
 Usage:
     python3 tools/make_openings.py <engine_binary> <output_path> <count>
 
-Requires python-chess (`pip install chess`). The RNG seed is fixed to 4242 so
-re-running against the same engine build produces the same book.
+Requires python-chess (`pip install chess`). A fixed seed makes opening
+selection repeatable for a given engine build.
 """
 
-import random, subprocess, sys
+import argparse
+import random
+import subprocess
+from pathlib import Path
+
 import chess
 
-random.seed(4242)
-binary, out_path, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
-
-proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
-
-
-def send(line):
-    """Send one UCI command line to the engine and flush it right away."""
-    proc.stdin.write(line + "\n")
-    proc.stdin.flush()
+RANDOM_SEED = 4242
+SEARCH_DEPTH = 7
+BALANCED_SCORE_LIMIT = 100
+OPENING_PLIES = (6, 8)
 
 
-def wait(prefix):
-    """Block until the engine prints a line starting with `prefix`."""
-    while True:
-        line = proc.stdout.readline().strip()
-        if line.startswith(prefix):
-            return line
+class UciEngine:
+    def __init__(self, binary: Path) -> None:
+        self.process = subprocess.Popen(
+            [str(binary)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+
+    def send(self, command: str) -> None:
+        if self.process.stdin is None:
+            raise RuntimeError("engine stdin is unavailable")
+        self.process.stdin.write(command + "\n")
+        self.process.stdin.flush()
+
+    def read_until(self, prefix: str) -> str:
+        if self.process.stdout is None:
+            raise RuntimeError("engine stdout is unavailable")
+        while line := self.process.stdout.readline():
+            line = line.strip()
+            if line.startswith(prefix):
+                return line
+        raise RuntimeError(f"engine exited before sending {prefix!r}")
+
+    def evaluate(self, fen: str, depth: int) -> int:
+        self.send(f"position fen {fen}")
+        self.send(f"go depth {depth}")
+        score = 0
+        while True:
+            line = self.read_line()
+            if line.startswith("info") and " score cp " in line:
+                tokens = line.split()
+                score = int(tokens[tokens.index("cp") + 1])
+            if line.startswith("bestmove"):
+                return score
+
+    def read_line(self) -> str:
+        if self.process.stdout is None:
+            raise RuntimeError("engine stdout is unavailable")
+        line = self.process.stdout.readline()
+        if not line:
+            raise RuntimeError("engine exited during search")
+        return line.strip()
+
+    def close(self) -> None:
+        if self.process.poll() is None:
+            self.send("quit")
+            self.process.wait()
 
 
-def eval_depth(fen, depth):
-    """Search `fen` to `depth` plies and return the final centipawn score."""
-    send(f"position fen {fen}")
-    send(f"go depth {depth}")
-    score = 0
-    while True:
-        line = proc.stdout.readline().strip()
-        if line.startswith("info") and " score cp " in line:
-            tok = line.split()
-            score = int(tok[tok.index("cp") + 1])
-        if line.startswith("bestmove"):
-            return score
+def generate_openings(engine: UciEngine, count: int) -> list[str]:
+    """Keep unique nonterminal positions whose depth-limited score is balanced."""
+    randomizer = random.Random(RANDOM_SEED)
+    seen_positions = set()
+    openings = []
+
+    while len(openings) < count:
+        board = chess.Board()
+        for _ in range(randomizer.choice(OPENING_PLIES)):
+            board.push(randomizer.choice(list(board.legal_moves)))
+            if board.is_game_over():
+                break
+        if board.is_game_over():
+            continue
+
+        fen = board.fen()
+        # Excluding move clocks lets transpositions share one deduplication key.
+        position_key = " ".join(fen.split()[:4])
+        if position_key in seen_positions:
+            continue
+        if abs(engine.evaluate(fen, SEARCH_DEPTH)) <= BALANCED_SCORE_LIMIT:
+            seen_positions.add(position_key)
+            openings.append(fen)
+
+    return openings
 
 
-send("uci")
-wait("uciok")
-seen = set()
-fens = []
-while len(fens) < count:
-    b = chess.Board()
-    for _ in range(random.choice([6, 8])):
-        moves = list(b.legal_moves)
-        b.push(random.choice(moves))
-        if b.is_game_over():
-            break
-    if b.is_game_over():
-        continue
-    fen = b.fen()
-    # Strip halfmove/fullmove clocks so transpositions don't slip through twice.
-    key = fen.rsplit(" ", 2)[0]
-    if key in seen:
-        continue
-    if abs(eval_depth(fen, 7)) <= 100:
-        seen.add(key)
-        fens.append(fen)
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("engine", type=Path, help="Wustite executable")
+    parser.add_argument("output", type=Path, help="path for generated FENs")
+    parser.add_argument("count", type=int, help="number of openings to generate")
+    arguments = parser.parse_args()
 
-open(out_path, "w").write("\n".join(fens) + "\n")
-send("quit")
-print(len(fens))
+    engine = UciEngine(arguments.engine)
+    try:
+        engine.send("uci")
+        engine.read_until("uciok")
+        openings = generate_openings(engine, arguments.count)
+    finally:
+        engine.close()
+
+    arguments.output.write_text("\n".join(openings) + "\n", encoding="utf-8")
+    print(len(openings))
+
+
+if __name__ == "__main__":
+    main()

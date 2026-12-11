@@ -2,6 +2,7 @@
 //!
 //! Covers handshake/options, move-list playback, FEN + depth search, `stop` on
 //! `go infinite`, `go perft`, and `go ponder` / `ponderhit` timing.
+//! Run with `cargo test --test uci`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -41,9 +42,9 @@ impl Session {
         let mut lines = Vec::new();
         loop {
             let mut line = String::new();
-            let n = self.reader.read_line(&mut line).expect("read");
+            let bytes_read = self.reader.read_line(&mut line).expect("read");
             assert!(
-                n > 0,
+                bytes_read > 0,
                 "engine closed before sending {prefix:?}; got {lines:?}"
             );
             let line = line.trim().to_string();
@@ -67,9 +68,13 @@ fn handshake_and_options() {
     let mut engine = Session::start();
     engine.send("uci");
     let lines = engine.read_until("uciok");
-    assert!(lines.iter().any(|l| l.starts_with("id name Wustite")));
-    assert!(lines.iter().any(|l| l.contains("option name Hash")));
-    assert!(lines.iter().any(|l| l.contains("option name Threads")));
+    assert!(lines.iter().any(|line| line.starts_with("id name Wustite")));
+    assert!(lines.iter().any(|line| line.contains("option name Hash")));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("option name Threads"))
+    );
     engine.send("setoption name Hash value 32");
     engine.send("setoption name Threads value 2");
     engine.send("isready");
@@ -86,21 +91,23 @@ fn plays_a_legal_move_from_a_move_list() {
     engine.send("position startpos moves e2e4 e7e5 g1f3 b8c6");
     engine.send("go movetime 200");
     let lines = engine.read_until("bestmove");
-    let best = lines
+    let best_move = lines
         .last()
-        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|line| line.split_whitespace().nth(1))
         .expect("bestmove token")
         .to_string();
 
-    let mut pos = Position::startpos();
-    for text in ["e2e4", "e7e5", "g1f3", "b8c6"] {
-        pos = pos.make_move(parse_move(&pos, text).expect("legal"));
+    let mut position = Position::startpos();
+    for uci_move in ["e2e4", "e7e5", "g1f3", "b8c6"] {
+        position = position.make_move(parse_move(&position, uci_move).expect("legal"));
     }
     assert!(
-        legal_moves(&pos).iter().any(|m| m.to_string() == best),
-        "illegal bestmove {best}"
+        legal_moves(&position)
+            .iter()
+            .any(|chess_move| chess_move.to_string() == best_move),
+        "illegal bestmove {best_move}"
     );
-    assert!(lines.iter().any(|l| l.starts_with("info depth")));
+    assert!(lines.iter().any(|line| line.starts_with("info depth")));
     engine.quit();
 }
 
@@ -111,7 +118,7 @@ fn fen_position_and_depth_limit() {
     engine.send("go depth 6");
     let lines = engine.read_until("bestmove");
     assert_eq!(lines.last().expect("line"), "bestmove a1a8");
-    assert!(lines.iter().any(|l| l.contains("score mate 1")));
+    assert!(lines.iter().any(|line| line.contains("score mate 1")));
     engine.quit();
 }
 
@@ -171,8 +178,8 @@ impl Channel {
     fn wait_for(&self, prefix: &str, timeout: Duration) -> Option<String> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            match self.lines.recv_timeout(remaining) {
+            let remaining_time = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.lines.recv_timeout(remaining_time) {
                 Ok(line) if line.starts_with(prefix) => return Some(line),
                 Ok(_) => {}
                 Err(_) => return None,

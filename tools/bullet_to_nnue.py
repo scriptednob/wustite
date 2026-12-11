@@ -1,34 +1,50 @@
-﻿"""Convert a Bullet `quantised.bin` (768x128 SCReLU) into Wustite's WNNU v1 format.
-
-Reads the packed little-endian `i16` weights and biases from the front of
-Bullet's binary (ignoring any trailing padding), prepends the 16-byte `WNNU`
-v1 header, and widens the output bias from `i16` to `i32`.
+"""Convert a Bullet quantised network to Wustite's WNNU v1 format.
 
 Usage:
     python3 tools/bullet_to_nnue.py <quantised.bin> <output.nnue>
 """
 
+import argparse
 import struct
-import sys
+from pathlib import Path
 
-INPUTS = 768
-HIDDEN = 128
+INPUT_SIZE = 768
+HIDDEN_SIZE = 128
 
-src, dst = sys.argv[1], sys.argv[2]
-data = open(src, "rb").read()
 
-# Bullet lays out all parameters as contiguous little-endian i16s (with optional trailing padding).
-count = INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1
-vals = struct.unpack(f"<{count}h", data[: 2 * count])
+def convert_network(source: Path, destination: Path) -> None:
+    data = source.read_bytes()
+    parameter_count = INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + 2 * HIDDEN_SIZE + 1
 
-ft_w = vals[: INPUTS * HIDDEN]
-ft_b = vals[INPUTS * HIDDEN : INPUTS * HIDDEN + HIDDEN]
-out_w = vals[INPUTS * HIDDEN + HIDDEN : INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN]
-out_b = vals[-1]
+    # unpack_from reads the packed little-endian parameters and ignores trailing padding.
+    parameters = struct.unpack_from(f"<{parameter_count}h", data)
+    feature_weight_end = INPUT_SIZE * HIDDEN_SIZE
+    feature_bias_end = feature_weight_end + HIDDEN_SIZE
+    output_weight_end = feature_bias_end + 2 * HIDDEN_SIZE
 
-with open(dst, "wb") as f:
-    # Header: magic ("WNNU"), version (1), input size (768), hidden size (128).
-    f.write(b"WNNU" + struct.pack("<III", 1, INPUTS, HIDDEN))
-    f.write(struct.pack(f"<{len(ft_w) + len(ft_b) + len(out_w)}h", *ft_w, *ft_b, *out_w))
-    # WNNU v1 stores the output bias as a 32-bit signed int.
-    f.write(struct.pack("<i", out_b))
+    feature_weights = parameters[:feature_weight_end]
+    feature_biases = parameters[feature_weight_end:feature_bias_end]
+    output_weights = parameters[feature_bias_end:output_weight_end]
+    output_bias = parameters[-1]
+
+    packed_parameters = struct.pack(
+        f"<{len(feature_weights) + len(feature_biases) + len(output_weights)}h",
+        *feature_weights,
+        *feature_biases,
+        *output_weights,
+    )
+    header = b"WNNU" + struct.pack("<III", 1, INPUT_SIZE, HIDDEN_SIZE)
+    # WNNU stores the output bias as i32, while Bullet stores it as i16.
+    destination.write_bytes(header + packed_parameters + struct.pack("<i", output_bias))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("source", type=Path, help="Bullet quantised network")
+    parser.add_argument("destination", type=Path, help="Wustite WNNU output")
+    arguments = parser.parse_args()
+    convert_network(arguments.source, arguments.destination)
+
+
+if __name__ == "__main__":
+    main()

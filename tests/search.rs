@@ -3,6 +3,7 @@
 //! Checks exact mate distances (default and all-features-on), PV legality,
 //! single-thread determinism, time/node limits, Lazy SMP, PeSTO symmetry,
 //! pin-aware SEE, concurrent lockless TT stress, and bare-king mop-up.
+//! Run with `cargo test --test search`.
 
 use std::time::{Duration, Instant};
 
@@ -68,8 +69,8 @@ fn finds_forced_mates_with_exact_distance() {
         let fen = parts.next().expect("fen");
         let moves: u32 = parts.next().expect("n").parse().expect("number");
         let solutions: Vec<&str> = parts.next().expect("solutions").split(' ').collect();
-        let pos = Position::from_fen(fen).expect("valid fen");
-        let result = search_depth(&pos, 9, 16);
+        let position = Position::from_fen(fen).expect("valid fen");
+        let result = search_depth(&position, 9, 16);
         assert_eq!(
             result.score,
             MATE - (2 * moves as i32 - 1),
@@ -84,14 +85,14 @@ fn finds_forced_mates_with_exact_distance() {
     }
 }
 
-fn search_with(pos: &Position, depth: i32, params: Params) -> wustite::search::SearchResult {
+fn search_with(position: &Position, depth: i32, params: Params) -> wustite::search::SearchResult {
     let tt = TranspositionTable::new(16);
     let shared = SharedState::new();
     let limits = SearchLimits::depth_only(depth);
     let mut heuristics = vec![Heuristics::new()];
     think(
-        pos,
-        &[pos.hash()],
+        position,
+        &[position.hash()],
         &limits,
         &tt,
         &shared,
@@ -123,8 +124,8 @@ fn every_feature_keeps_exact_mate_distances() {
         let fen = parts.next().expect("fen");
         let moves: u32 = parts.next().expect("n").parse().expect("number");
         let solutions: Vec<&str> = parts.next().expect("solutions").split(' ').collect();
-        let pos = Position::from_fen(fen).expect("valid fen");
-        let result = search_with(&pos, 10, every_feature());
+        let position = Position::from_fen(fen).expect("valid fen");
+        let result = search_with(&position, 10, every_feature());
         assert_eq!(
             result.score,
             MATE - (2 * moves as i32 - 1),
@@ -142,21 +143,21 @@ fn every_feature_keeps_exact_mate_distances() {
 #[test]
 fn every_feature_returns_legal_moves_with_playable_pvs() {
     for fen in random_fens(40) {
-        let pos = Position::from_fen(fen).expect("fen");
-        let result = search_with(&pos, 7, every_feature());
-        let legal = legal_moves(&pos);
+        let position = Position::from_fen(fen).expect("fen");
+        let result = search_with(&position, 7, every_feature());
+        let legal = legal_moves(&position);
         assert!(
             legal.contains(&result.best_move),
             "{fen}: {} is illegal",
             result.best_move
         );
-        let mut current = pos;
-        for mv in &result.pv {
+        let mut current = position;
+        for principal_move in &result.pv {
             assert!(
-                legal_moves(&current).contains(mv),
-                "{fen}: illegal pv move {mv}"
+                legal_moves(&current).contains(principal_move),
+                "{fen}: illegal pv move {principal_move}"
             );
-            current = current.make_move(*mv);
+            current = current.make_move(*principal_move);
         }
     }
 }
@@ -164,32 +165,32 @@ fn every_feature_returns_legal_moves_with_playable_pvs() {
 #[test]
 fn best_moves_are_legal_and_pv_is_playable() {
     for fen in random_fens(25) {
-        let pos = Position::from_fen(fen).expect("fen");
-        let result = search_depth(&pos, 5, 16);
-        let legal = legal_moves(&pos);
+        let position = Position::from_fen(fen).expect("fen");
+        let result = search_depth(&position, 5, 16);
+        let legal = legal_moves(&position);
         assert!(
             legal.contains(&result.best_move),
             "{fen}: {} is illegal",
             result.best_move
         );
-        let mut current = pos;
-        for mv in &result.pv {
+        let mut current = position;
+        for principal_move in &result.pv {
             assert!(
-                legal_moves(&current).contains(mv),
-                "{fen}: illegal pv move {mv}"
+                legal_moves(&current).contains(principal_move),
+                "{fen}: illegal pv move {principal_move}"
             );
-            current = current.make_move(*mv);
+            current = current.make_move(*principal_move);
         }
     }
 }
 
 #[test]
 fn single_threaded_search_is_deterministic() {
-    let pos =
+    let position =
         Position::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
             .expect("fen");
-    let first = search_depth(&pos, 7, 16);
-    let second = search_depth(&pos, 7, 16);
+    let first = search_depth(&position, 7, 16);
+    let second = search_depth(&position, 7, 16);
     assert_eq!(first.nodes, second.nodes);
     assert_eq!(first.best_move, second.best_move);
     assert_eq!(first.score, second.score);
@@ -201,8 +202,8 @@ fn bare_kings_and_lone_minor_are_draws() {
         "8/8/4k3/8/8/3K4/8/8 w - - 0 1",
         "8/8/4k3/8/8/3K1B2/8/8 w - - 0 1",
     ] {
-        let pos = Position::from_fen(fen).expect("fen");
-        assert_eq!(search_depth(&pos, 6, 16).score, 0, "{fen}");
+        let position = Position::from_fen(fen).expect("fen");
+        assert_eq!(search_depth(&position, 6, 16).score, 0, "{fen}");
     }
 }
 
@@ -212,15 +213,15 @@ fn stalemate_and_checkmate_positions_have_no_move() {
         "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",
         "R5k1/5ppp/8/8/8/8/8/6K1 b - - 0 1",
     ] {
-        let pos = Position::from_fen(fen).expect("fen");
-        let result = search_depth(&pos, 4, 16);
+        let position = Position::from_fen(fen).expect("fen");
+        let result = search_depth(&position, 4, 16);
         assert!(result.best_move.is_none(), "{fen}");
     }
 }
 
 #[test]
 fn respects_time_limits() {
-    let pos = Position::startpos();
+    let position = Position::startpos();
     let tt = TranspositionTable::new(16);
     let shared = SharedState::new();
     let mut limits = SearchLimits::depth_only(100);
@@ -229,8 +230,8 @@ fn respects_time_limits() {
     limits.start = Instant::now();
     let mut heuristics = vec![Heuristics::new()];
     let result = think(
-        &pos,
-        &[pos.hash()],
+        &position,
+        &[position.hash()],
         &limits,
         &tt,
         &shared,
@@ -240,20 +241,20 @@ fn respects_time_limits() {
     );
     let elapsed = limits.start.elapsed();
     assert!(elapsed < Duration::from_millis(400), "took {elapsed:?}");
-    assert!(legal_moves(&pos).contains(&result.best_move));
+    assert!(legal_moves(&position).contains(&result.best_move));
 }
 
 #[test]
 fn respects_node_limits() {
-    let pos = Position::startpos();
+    let position = Position::startpos();
     let tt = TranspositionTable::new(16);
     let shared = SharedState::new();
     let mut limits = SearchLimits::depth_only(100);
     limits.nodes = 50_000;
     let mut heuristics = vec![Heuristics::new()];
     let result = think(
-        &pos,
-        &[pos.hash()],
+        &position,
+        &[position.hash()],
         &limits,
         &tt,
         &shared,
@@ -270,7 +271,7 @@ fn respects_node_limits() {
 
 #[test]
 fn multi_threaded_search_returns_legal_moves() {
-    let pos =
+    let position =
         Position::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
             .expect("fen");
     let tt = TranspositionTable::new(16);
@@ -278,8 +279,8 @@ fn multi_threaded_search_returns_legal_moves() {
     let limits = SearchLimits::depth_only(8);
     let mut heuristics: Vec<_> = (0..3).map(|_| Heuristics::new()).collect();
     let result = think(
-        &pos,
-        &[pos.hash()],
+        &position,
+        &[position.hash()],
         &limits,
         &tt,
         &shared,
@@ -287,16 +288,16 @@ fn multi_threaded_search_returns_legal_moves() {
         &mut heuristics,
         false,
     );
-    assert!(legal_moves(&pos).contains(&result.best_move));
+    assert!(legal_moves(&position).contains(&result.best_move));
     assert!(result.nodes > 0);
 }
 
 #[test]
 fn evaluation_is_color_symmetric() {
     for fen in random_fens(150) {
-        let pos = Position::from_fen(fen).expect("fen");
+        let position = Position::from_fen(fen).expect("fen");
         let mirrored = Position::from_fen(&mirror_fen(fen)).expect("mirrored fen");
-        assert_eq!(evaluate(&pos), evaluate(&mirrored), "{fen}");
+        assert_eq!(evaluate(&position), evaluate(&mirrored), "{fen}");
     }
 }
 
@@ -341,10 +342,10 @@ fn static_exchange_values() {
 
 #[test]
 fn static_exchange_respects_pins() {
-    let pos = Position::from_fen("4k3/8/4n3/2p5/8/B7/8/4R1K1 w - - 0 1").expect("fen");
+    let position = Position::from_fen("4k3/8/4n3/2p5/8/B7/8/4R1K1 w - - 0 1").expect("fen");
     let mv = Move::new(Square::A3, Square::C5, flag::CAPTURE);
-    assert!(see_ge(&pos, mv, 100));
-    assert!(!see_ge(&pos, mv, 101));
+    assert!(see_ge(&position, mv, 100));
+    assert!(!see_ge(&position, mv, 101));
 
     let unpinned = Position::from_fen("4k3/8/4n3/2p5/8/B7/8/6K1 w - - 0 1").expect("fen");
     assert!(!see_ge(&unpinned, mv, 0));
@@ -435,28 +436,28 @@ fn nnue_search_is_deterministic_legal_and_finds_mates() {
         ..Params::default()
     };
 
-    let pos =
+    let position =
         Position::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
             .expect("fen");
-    let first = search_with(&pos, 7, params);
-    let second = search_with(&pos, 7, params);
+    let first = search_with(&position, 7, params);
+    let second = search_with(&position, 7, params);
     assert_eq!(first.nodes, second.nodes);
     assert_eq!(first.best_move, second.best_move);
-    assert!(legal_moves(&pos).contains(&first.best_move));
+    assert!(legal_moves(&position).contains(&first.best_move));
 
     for line in MATES.lines().take(4) {
         let mut parts = line.split(';');
         let fen = parts.next().expect("fen");
         let moves: u32 = parts.next().expect("n").parse().expect("number");
-        let pos = Position::from_fen(fen).expect("valid fen");
-        let result = search_with(&pos, 10, params);
+        let position = Position::from_fen(fen).expect("valid fen");
+        let result = search_with(&position, 10, params);
         assert_eq!(result.score, MATE - (2 * moves as i32 - 1), "{fen}");
     }
 
     for fen in random_fens(25) {
-        let pos = Position::from_fen(fen).expect("fen");
-        let result = search_with(&pos, 6, params);
-        assert!(legal_moves(&pos).contains(&result.best_move), "{fen}");
+        let position = Position::from_fen(fen).expect("fen");
+        let result = search_with(&position, 6, params);
+        assert!(legal_moves(&position).contains(&result.best_move), "{fen}");
     }
 
     let aggressive = Params {
@@ -471,9 +472,9 @@ fn nnue_search_is_deterministic_legal_and_finds_mates() {
         ..Params::default()
     };
     for fen in random_fens(6) {
-        let pos = Position::from_fen(fen).expect("fen");
-        let result = search_with(&pos, 9, aggressive);
-        assert!(legal_moves(&pos).contains(&result.best_move), "{fen}");
+        let position = Position::from_fen(fen).expect("fen");
+        let result = search_with(&position, 9, aggressive);
+        assert!(legal_moves(&position).contains(&result.best_move), "{fen}");
     }
     wustite::nnue::load_embedded().expect("embedded network");
 }
@@ -487,8 +488,8 @@ fn bare_king_eval_applies_only_to_lone_king_endings() {
         "7k/8/8/6K1/6R1/8/8/8 b - - 0 1",
     ];
     for fen in applies {
-        let pos = Position::from_fen(fen).expect("fen");
-        let score = bare_king_eval(&pos).expect("applies");
+        let position = Position::from_fen(fen).expect("fen");
+        let score = bare_king_eval(&position).expect("applies");
         let mirrored = Position::from_fen(&mirror_fen(fen)).expect("fen");
         assert_eq!(bare_king_eval(&mirrored), Some(score), "{fen}");
     }
@@ -509,7 +510,7 @@ fn bare_king_eval_applies_only_to_lone_king_endings() {
         "8/8/8/8/8/5P2/k2K4/8 w - - 0 1",
     ];
     for fen in none {
-        let pos = Position::from_fen(fen).expect("fen");
-        assert_eq!(bare_king_eval(&pos), None, "{fen}");
+        let position = Position::from_fen(fen).expect("fen");
+        assert_eq!(bare_king_eval(&position), None, "{fen}");
     }
 }
