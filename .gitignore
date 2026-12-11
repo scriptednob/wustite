@@ -6,3 +6,4 @@ Cargo.lock.bak
 /test.txt
 /*.nnue
 /testing/
+__pycache__/
