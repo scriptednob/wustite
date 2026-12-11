@@ -11,6 +11,8 @@
 //! Run from the CLI with `wustite bench [depth]` (default 12), or inside UCI
 //! with `bench [depth]` (default 10).
 //!
+//! # Examples
+//!
 //! ```no_run
 //! use wustite::bench;
 //! use wustite::search::Params;
@@ -54,26 +56,27 @@ pub struct BenchReport {
 /// Search every position in [`BENCH_FENS`] to `depth` plies and return the totals.
 ///
 /// Clears the transposition table and history tables before each position so
-/// earlier positions don't affect later ones. Pass `verbose = true` to print
-/// each position's best move and node count as it finishes.
+/// earlier positions don't affect later ones. The search clamps depth to its
+/// supported range. Pass `verbose = true` to print each position's best move
+/// and node count as it finishes.
+///
+/// # Panics
+/// Panics if a FEN in [`BENCH_FENS`] is invalid.
 pub fn run(depth: i32, params: Params, verbose: bool) -> BenchReport {
     let tt = TranspositionTable::new(16);
     let mut heuristics = vec![Heuristics::new()];
     let start = Instant::now();
-    let mut total = 0u64;
+    let mut total_nodes = 0u64;
 
-    for (i, fen) in BENCH_FENS.iter().enumerate() {
-        let Ok(pos) = Position::from_fen(fen) else {
-            println!("bench position {} is not valid: {fen}", i + 1);
-            continue;
-        };
+    for (position_index, fen) in BENCH_FENS.iter().enumerate() {
+        let position = Position::from_fen(fen).expect("benchmark FEN should be valid");
         tt.clear();
         heuristics[0].clear();
         let shared = SharedState::new();
         let limits = SearchLimits::depth_only(depth);
         let result = think(
-            &pos,
-            &[pos.hash()],
+            &position,
+            &[position.hash()],
             &limits,
             &tt,
             &shared,
@@ -81,11 +84,11 @@ pub fn run(depth: i32, params: Params, verbose: bool) -> BenchReport {
             &mut heuristics,
             false,
         );
-        total += result.nodes;
+        total_nodes += result.nodes;
         if verbose {
             println!(
                 "position {:>2}/{}: bestmove {} nodes {}",
-                i + 1,
+                position_index + 1,
                 BENCH_FENS.len(),
                 result.best_move,
                 result.nodes
@@ -94,7 +97,7 @@ pub fn run(depth: i32, params: Params, verbose: bool) -> BenchReport {
     }
 
     BenchReport {
-        nodes: total,
+        nodes: total_nodes,
         seconds: start.elapsed().as_secs_f64(),
     }
 }

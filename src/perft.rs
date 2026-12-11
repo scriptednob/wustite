@@ -10,6 +10,8 @@
 //! (`wustite perft`, `divide`, `suite`) and UCI `go perft` all call into this
 //! module.
 //!
+//! # Examples
+//!
 //! ```
 //! use wustite::Position;
 //! use wustite::perft::perft;
@@ -43,7 +45,7 @@ pub struct PerftCase {
     pub name: &'static str,
     /// Starting FEN for the test.
     pub fen: &'static str,
-    /// Expected `(depth, nodes)` pairs.
+    /// Expected `(depth_in_plies, leaf_count)` pairs, ordered by depth.
     pub results: &'static [(u32, u64)],
 }
 
@@ -123,34 +125,40 @@ pub static SUITE: &[PerftCase] = &[
 
 /// Count leaf nodes `depth` plies below `pos`.
 ///
-/// Returns `1` at depth 0 and bulk-counts legal moves directly at depth 1.
+/// Returns `1` at depth 0 and counts legal moves directly at depth 1.
 pub fn perft(pos: &Position, depth: u32) -> u64 {
     if depth == 0 {
         return 1;
     }
-    let mut list = MoveList::new();
-    generate::<GEN_ALL>(pos, &mut list);
+    let mut legal_moves = MoveList::new();
+    generate::<GEN_ALL>(pos, &mut legal_moves);
     if depth == 1 {
-        return list.len() as u64;
+        return legal_moves.len() as u64;
     }
-    let mut nodes = 0;
-    for &mv in list.iter() {
-        nodes += perft(&pos.make_move(mv), depth - 1);
+    let mut leaf_count = 0;
+    for &chess_move in legal_moves.iter() {
+        leaf_count += perft(&pos.make_move(chess_move), depth - 1);
     }
-    nodes
+    leaf_count
 }
 
 /// Run perft for each legal root move, sorted alphabetically by UCI string.
 ///
 /// Sorting makes the output easy to diff against Stockfish or another engine's
-/// `go perft`. For `depth >= 1`, summing the counts matches `perft(pos, depth)`.
+/// `go perft`. For `depth >= 1`, summing the counts matches `perft(pos, depth)`;
+/// at depth 0, each root move is listed with a count of 1.
 pub fn divide(pos: &Position, depth: u32) -> Vec<(Move, u64)> {
-    let mut list = MoveList::new();
-    generate::<GEN_ALL>(pos, &mut list);
-    let mut out: Vec<(Move, u64)> = list
+    let mut root_moves = MoveList::new();
+    generate::<GEN_ALL>(pos, &mut root_moves);
+    let mut rows: Vec<(Move, u64)> = root_moves
         .iter()
-        .map(|&mv| (mv, perft(&pos.make_move(mv), depth.saturating_sub(1))))
+        .map(|&chess_move| {
+            (
+                chess_move,
+                perft(&pos.make_move(chess_move), depth.saturating_sub(1)),
+            )
+        })
         .collect();
-    out.sort_by_key(|(mv, _)| mv.to_string());
-    out
+    rows.sort_by_key(|(chess_move, _)| chess_move.to_string());
+    rows
 }

@@ -22,8 +22,11 @@
 //! [`Position::from_fen`] validates piece counts, king counts (exactly one per
 //! side), no pawns on ranks 1/8, and that the side not to move isn't already in
 //! check. Castling flags that don't match pieces on their home squares are
-//! silently stripped, an unplayable en passant square is ignored, and the
-//! halfmove/fullmove fields are optional.
+//! silently stripped. An en passant target is retained only when a pawn can
+//! capture there pseudo-legally; malformed or wrong-rank targets are rejected.
+//! The optional halfmove and fullmove fields default to 0 and 1.
+//!
+//! # Examples
 //!
 //! ```
 //! use wustite::Position;
@@ -65,7 +68,7 @@ pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq 
 /// Sentinel value for `ep` when no en passant capture is available.
 const NO_SQUARE: u8 = 64;
 
-/// Build the per-square bitmask of castling rights that survive a move touching that square.
+// A king or rook move clears rights whenever it touches one of its home squares.
 const fn build_castle_mask() -> [u8; 64] {
     let mut mask = [ALL_CASTLING; 64];
     mask[Square::A1.idx()] = ALL_CASTLING & !WHITE_QUEEN_SIDE;
@@ -81,6 +84,8 @@ const fn build_castle_mask() -> [u8; 64] {
 static CASTLE_MASK: [u8; 64] = build_castle_mask();
 
 /// Error returned when parsing a malformed or illegal FEN string.
+///
+/// # Examples
 ///
 /// ```
 /// use wustite::Position;
@@ -119,6 +124,8 @@ impl std::error::Error for FenError {}
 /// `PartialEq` compares every field including move clocks; for repetition or
 /// transposition equality, use [`Position::hash`].
 ///
+/// # Examples
+///
 /// ```
 /// use wustite::{Color, PieceType, Position, Square};
 ///
@@ -143,7 +150,6 @@ pub struct Position {
 }
 
 impl Position {
-    /// Blank board with white to move, used internally while parsing FENs.
     fn empty() -> Position {
         Position {
             pieces: [Bitboard::EMPTY; 6],
@@ -193,7 +199,7 @@ impl Position {
         self.fullmove
     }
 
-    /// En passant target square, or `None` if no enemy pawn can capture there.
+    /// En passant target square, or `None` if no enemy pawn can capture there pseudo-legally.
     #[inline(always)]
     pub fn ep_square(&self) -> Option<Square> {
         if self.ep == NO_SQUARE {
@@ -204,6 +210,9 @@ impl Position {
     }
 
     /// Piece on `sq`, if any (O(1) mailbox read).
+    ///
+    /// # Panics
+    /// Panics if `sq` is not a valid board square.
     #[inline(always)]
     pub fn piece_on(&self, sq: Square) -> Option<Piece> {
         self.mailbox[sq.idx()]
@@ -243,6 +252,9 @@ impl Position {
     ///
     /// Taking `occ` explicitly lets SEE strip captured pieces to reveal x-rays and
     /// lets en passant checks test king safety after both pawns disappear.
+    ///
+    /// # Panics
+    /// Panics if `sq` is not a valid board square.
     #[inline(always)]
     pub fn attackers_to(&self, sq: Square, occ: Bitboard) -> Bitboard {
         let pawns = (pawn_attacks(Color::White, sq) & self.pieces(Color::Black, PieceType::Pawn))
@@ -262,6 +274,9 @@ impl Position {
     ///
     /// Short-circuits on the first attacker found. King move generation calls this
     /// with the king removed from `occ` so the king can't back up along a checking ray.
+    ///
+    /// # Panics
+    /// Panics if `sq` is not a valid board square.
     #[inline(always)]
     pub fn attacked_by(&self, sq: Square, by: Color, occ: Bitboard) -> bool {
         let theirs = self.colors[by.idx()];
@@ -312,7 +327,6 @@ impl Position {
         minors.count() <= 1
     }
 
-    /// Place `piece` on an empty square and update bitboards, mailbox, and hash.
     #[inline(always)]
     fn put_piece(&mut self, piece: Piece, sq: Square) {
         let bit = sq.bb();
@@ -322,7 +336,6 @@ impl Position {
         self.hash ^= ZOBRIST.piece_square[piece.idx()][sq.idx()];
     }
 
-    /// Clear `sq` if occupied and update bitboards, mailbox, and hash.
     #[inline(always)]
     fn remove_piece(&mut self, sq: Square) {
         if let Some(piece) = self.mailbox[sq.idx()] {
@@ -334,7 +347,6 @@ impl Position {
         }
     }
 
-    /// Slide the piece on `from` to an empty `to` square with single XOR updates.
     #[inline(always)]
     fn move_piece(&mut self, from: Square, to: Square) {
         if let Some(piece) = self.mailbox[from.idx()] {
@@ -384,6 +396,8 @@ impl Position {
 
     /// Return a new position with legal move `mv` applied, leaving `self` untouched.
     ///
+    /// # Examples
+    ///
     /// ```
     /// use wustite::Position;
     /// use wustite::movegen::legal_moves;
@@ -395,13 +409,16 @@ impl Position {
     ///     assert_eq!(child.side_to_move(), !pos.side_to_move());
     /// }
     /// ```
+    ///
+    /// # Panics
+    /// May panic in debug builds if `mv` starts from an empty square. `mv` must be legal.
     pub fn make_move(&self, mv: Move) -> Position {
         let mut next = *self;
         next.apply_move(mv);
         next
     }
 
-    /// In-place update helper called on the fresh copy inside [`Position::make_move`].
+    // This only mutates the copy created by `make_move`; callers must pass a legal move.
     fn apply_move(&mut self, mv: Move) {
         let us = self.side;
         let them = us.flip();
@@ -482,8 +499,11 @@ impl Position {
 
     /// Parse a FEN string into a validated [`Position`].
     ///
+    /// # Errors
     /// Returns [`FenError::MissingField`] if piece placement or side-to-move is
     /// missing, or [`FenError::Invalid`] if the board state is malformed or illegal.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use wustite::Position;

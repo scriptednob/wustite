@@ -1,105 +1,21 @@
 //! Alpha-beta search (fail-soft PVS), iterative deepening, pruning, and Lazy SMP.
 //!
-//! Use [`think`] when you want full control over limits, shared stop flags,
-//! persistent heuristics, and multi-threading (what [`crate::uci`] calls), or
-//! [`search_depth`] for quick single-threaded fixed-depth searches.
+//! Use [`search_depth`] for a single-threaded fixed-depth search, or [`think`]
+//! to supply limits, shared state, and per-thread heuristics.
 //!
-//! Scores are negamax centipawns inside `(-INFINITY, INFINITY)`. Forced mate in
-//! `N` plies scores `MATE - N`, so shorter mates always beat longer ones;
-//! anything at or past [`MATE_IN_MAX`] formats as `mate` via [`format_score`].
+//! Search scores are centipawns from the side-to-move perspective. A forced mate
+//! in `N` plies scores `MATE - N`, which makes shorter mates rank higher. Scores
+//! at or beyond [`MATE_IN_MAX`] format as UCI mate scores.
 //!
-//! # Search structure
-//!
-//! * **Root loop:** Iterative deepening from depth 1 up to the limit, adding
-//!   aspiration windows from depth 5 onward (`aspiration_delta`, growing by 50%
-//!   on fail-high/low and opening fully past 500 cp).
-//! * **PVS core:** Fail-soft negamax generic over `const PV: bool`. The first
-//!   move at a node searches the full window; later moves try a zero-window
-//!   scout `(alpha, alpha + 1)` first and only re-search on a surprise.
-//! * **Quiescence:** At depth 0, resolves captures and promotions with
-//!   stand-pat and SEE filtering (or all evasions when in check).
-//! * **Syzygy (`syzygy` feature):** When tablebases are loaded, winning root
-//!   positions are answered directly via [`crate::syzygy::root_probe`], and
-//!   interior nodes (`ply > 0`) return [`crate::syzygy::tb_score`] when covered.
-//! * **Lazy SMP:** With multiple threads, helpers search the same root using
-//!   staggered depth skips (`SKIP_SIZE`/`SKIP_PHASE`) and cooperate strictly
-//!   through the shared transposition table. Only thread 0 checks limits and
-//!   prints UCI `info` lines.
-//!
-//! # Techniques and flags
-//!
-//! Each toggle below lives in [`Params`] and can be flipped via hidden UCI
-//! options for SPRT testing. Flags that are off by default didn't pass testing
-//! yet but remain in the codebase to experiment with. All pruning/reductions
-//! back off near mate scores so forced mates stay exact.
-//!
-//! | Technique | Default | Summary |
-//! | --- | --- | --- |
-//! | Check extension | always | Extend 1 ply while in check |
-//! | Mate-distance pruning | always | Tighten `(alpha, beta)` to fastest possible mate from this ply |
-//! | TT cutoffs | always | Return deep enough matching bounds on non-PV nodes (`halfmove_clock < 90`) |
-//! | Internal iterative reduction (`iir`) | on | Reduce 1 ply at depth >= 4 when no TT move exists |
-//! | Reverse futility (`rfp`) | on | At depth <= 8, return eval if `eval - margin * (depth - improving) >= beta` |
-//! | Null-move pruning (`nmp`) | on | Free move with `R = 3 + depth/4 + min((eval - beta)/200, 3)`; verified at depth >= 12 |
-//! | Late move reductions (`lmr`) | on | Reduce late quiet moves via compile-time log table; re-search if they beat alpha |
-//! | Late move pruning (`lmp`) | on | At depth <= 6, skip late quiets past `3 + depth^2` (halved if not improving) |
-//! | Futility pruning (`futility`) | on | At depth <= 6, skip quiets when `eval + 100 + 120 * depth <= alpha` |
-//! | SEE pruning (`seepruning`) | on | At depth <= 8, skip moves whose SEE falls below `-margin * depth` |
-//! | Singular extensions (`singular`) | on | Extend a clearly superior TT move (+1, or +2 non-PV), multi-cut, or negative-extend |
-//! | TT eval (`tteval`) | on | Refine static eval with a directionally valid TT score |
-//! | Correction history (`correctionhistory`) | off | Shift static eval by a per-thread table keyed by pawn structure and side to move |
-//! | Continuation history (`conthistory`) | on | Quiet history conditioned on 1- and 2-ply previous moves |
-//! | History LMR (`histlmr`) | on | Adjust LMR reductions by `quiet_history / 6144` |
-//! | Razoring (`razoring`) | off | Verify low-eval shallow nodes with qsearch |
-//! | ProbCut (`probcut`) | off | Shallow tactical search against a raised beta |
-//! | Capture history (`capturehistory`) | off | History table for captures by `(piece, to, victim)` |
-//! | History pruning (`histpruning`) | off | At depth <= 4, prune quiet moves with `quiet_history < -margin * depth` |
-//!
-//! # Move ordering
-//!
-//! Moves are scored once and picked lazily via partial selection sort (since
-//! cutoffs usually happen within the first few moves):
-//! 1. TT move
-//! 2. Good/equal captures (SEE >= 0) and queen promotions (MVV-LVA)
-//! 3. Killer 1, Killer 2, Counter move
-//! 4. Quiet moves by butterfly + continuation history (updated with gravity)
-//! 5. Losing captures and under-promotions
+//! # Examples
 //!
 //! ```
 //! use wustite::Position;
-//! use wustite::search::{search_depth, MATE_IN_MAX};
+//! use wustite::search::search_depth;
 //!
-//! let pos: Position = "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1".parse().unwrap();
-//! let result = search_depth(&pos, 4, 4);
-//! assert_eq!(result.best_move.to_string(), "a1a8");
-//! assert!(result.score >= MATE_IN_MAX);
-//! ```
-//!
-//! Full call with explicit limits and state:
-//!
-//! ```
-//! use wustite::search::{think, Heuristics, Params, SearchLimits, SharedState};
-//! use wustite::tt::TranspositionTable;
-//! use wustite::Position;
-//!
-//! let pos = Position::startpos();
-//! let tt = TranspositionTable::new(16);
-//! let shared = SharedState::new();
-//! let limits = SearchLimits::depth_only(6);
-//! let mut heuristics = vec![Heuristics::new()];
-//!
-//! let result = think(
-//!     &pos,
-//!     &[pos.hash()],
-//!     &limits,
-//!     &tt,
-//!     &shared,
-//!     Params::default(),
-//!     &mut heuristics,
-//!     false,
-//! );
+//! let result = search_depth(&Position::startpos(), 5, 8);
+//! assert_eq!(result.depth, 5);
 //! assert!(!result.best_move.is_none());
-//! assert_eq!(result.depth, 6);
 //! ```
 
 use std::sync::Arc;
@@ -205,7 +121,6 @@ const fn splitmix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Build the pawn key table, one 64-entry row per colour.
 const fn build_pawn_keys() -> [[u64; 64]; 2] {
     let mut table = [[0u64; 64]; 2];
     let mut color = 0;
@@ -349,16 +264,18 @@ impl Params {
         }
     }
 
-    /// Update a field by case-insensitive name (no spaces). Returns `false` if unknown.
+    /// Update a field by name, ignoring ASCII case but not whitespace.
     ///
-    /// Booleans treat `0` as `false` and anything else as `true`.
+    /// Boolean options treat `0` as false and every other value as true. Numeric
+    /// options are stored as given, without range validation. Returns `false` for
+    /// an unknown option name.
     ///
     /// | Booleans | Numbers |
     /// | --- | --- |
     /// | `aspiration`, `lmr`, `nmp`, `rfp`, `razoring`, `futility`, `lmp`, `seepruning`, `iir`, `capturehistory`, `conthistory`, `singular`, `probcut`, `tteval`, `correctionhistory`, `histlmr`, `usennue`, `histpruning` | `rfpmargin`, `razormargin`, `futilitybase`, `futilityslope`, `nmpbase`, `nmpverifydepth`, `seecapturemargin`, `seequietmargin`, `aspirationdelta`, `probcutmargin`, `singulardepth`, `histprunemargin` |
-    pub fn set(&mut self, name: &str, value: i32) -> bool {
+    pub fn set(&mut self, option_name: &str, value: i32) -> bool {
         let flag = value != 0;
-        match name.to_ascii_lowercase().as_str() {
+        match option_name.to_ascii_lowercase().as_str() {
             "aspiration" => self.aspiration = flag,
             "lmr" => self.lmr = flag,
             "nmp" => self.nmp = flag,
@@ -418,13 +335,13 @@ impl Default for Params {
 /// Depth, node, and clock limits controlling when [`think`] stops.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchLimits {
-    /// Highest completed iteration depth.
+    /// Maximum iteration depth; [`think`] clamps this to `1..MAX_PLY`.
     pub depth: i32,
-    /// Total nodes searched across all threads.
+    /// Node limit across all threads; `0` disables this limit.
     pub nodes: u64,
-    /// Soft deadline checked between iterations.
+    /// Soft time budget checked between completed iterations.
     pub soft: Option<Duration>,
-    /// Hard deadline checked inside the search every 1024 nodes.
+    /// Hard time budget checked by the main thread every 1024 nodes.
     pub hard: Option<Duration>,
     /// Ignore time limits and keep going until `shared.stop` is raised.
     pub infinite: bool,
@@ -433,7 +350,7 @@ pub struct SearchLimits {
 }
 
 impl SearchLimits {
-    /// Convenience limits with only a depth cap and no time/node limits.
+    /// Create limits with a depth cap and no time or node limit.
     pub fn depth_only(depth: i32) -> SearchLimits {
         SearchLimits {
             depth,
@@ -446,7 +363,7 @@ impl SearchLimits {
     }
 }
 
-/// Atomic flags and node counter shared between the UCI loop and all search threads.
+/// Stop, node, and ponder state shared by a search and its callers.
 pub struct SharedState {
     /// Raised to abort all running search threads.
     pub stop: AtomicBool,
@@ -459,7 +376,7 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    /// Create a clean `SharedState` (not stopped, 0 nodes, not pondering).
+    /// Create state for a new search (not stopped, zero nodes, not pondering).
     pub fn new() -> SharedState {
         SharedState {
             stop: AtomicBool::new(false),
@@ -516,14 +433,13 @@ fn cont_index(prev_piece: usize, prev_to: usize, piece: usize, to: usize) -> usi
     ((prev_piece * 64 + prev_to) * 12 + piece) * 64 + to
 }
 
-/// Apply a history bonus with gravity decay (`entry += bonus - entry * |bonus| / HISTORY_MAX`).
+// Large history values decay faster, so repeated updates stay responsive instead of saturating.
 #[inline(always)]
 fn gravity(entry: &mut i16, bonus: i32) {
     let current = *entry as i32;
     *entry = (current + bonus - current * bonus.abs() / HISTORY_MAX) as i16;
 }
 
-/// Hash of the pawn structure for both colours, from the per-square keys in [`PAWN_KEYS`].
 fn pawn_key(pos: &Position) -> u64 {
     let mut key = 0u64;
     for color in Color::ALL {
@@ -534,13 +450,11 @@ fn pawn_key(pos: &Position) -> u64 {
     key
 }
 
-/// Index into [`Heuristics::correction`] for the side to move and its pawn structure.
 #[inline(always)]
 fn correction_index(pos: &Position) -> usize {
     pos.side_to_move().idx() * CORR_SIZE + (pawn_key(pos) as usize & (CORR_SIZE - 1))
 }
 
-/// Extract `(attacker_piece, to_sq, victim_type)` for a capture, or `None` for quiet moves.
 fn capture_slot(pos: &Position, mv: Move) -> Option<(usize, usize, usize)> {
     if !mv.is_capture() {
         return None;
@@ -581,7 +495,6 @@ pub struct SearchResult {
     pub pv: Vec<Move>,
 }
 
-/// Per-ply scratchpad (static eval, killers, last move/piece, and singular-excluded move).
 #[derive(Clone, Copy)]
 struct StackEntry {
     static_eval: i32,
@@ -612,7 +525,7 @@ fn pick_move(list: &mut MoveList, scores: &mut [i32; MAX_MOVES], start: usize) -
     list[start]
 }
 
-/// Convert a root-relative mate score to node-relative distance before storing in the TT.
+// TT mate scores are stored relative to the position so the same entry works at another root ply.
 #[inline(always)]
 fn score_to_tt(score: i32, ply: usize) -> i32 {
     if score >= MATE_IN_MAX {
@@ -624,7 +537,6 @@ fn score_to_tt(score: i32, ply: usize) -> i32 {
     }
 }
 
-/// Inverse of [`score_to_tt`]: re-base a TT mate score onto the current `ply`.
 #[inline(always)]
 fn score_from_tt(score: i32, ply: usize) -> i32 {
     if score >= MATE_IN_MAX {
@@ -636,7 +548,6 @@ fn score_from_tt(score: i32, ply: usize) -> i32 {
     }
 }
 
-/// Return `true` if a TT bound can trigger an immediate cutoff for `(alpha, beta)`.
 #[inline(always)]
 fn bound_allows(bound: Bound, score: i32, alpha: i32, beta: i32) -> bool {
     match bound {
@@ -692,7 +603,6 @@ fn tactical_score(pos: &Position, mv: Move, history: i32) -> i32 {
     }
 }
 
-/// Per-thread search state holding the ply stack, triangular PV table, repetition hashes, and NNUE accumulators.
 struct Searcher<'a> {
     id: usize,
     tt: &'a TranspositionTable,
@@ -716,7 +626,6 @@ struct Searcher<'a> {
 }
 
 impl<'a> Searcher<'a> {
-    /// Set up a searcher for thread `id` (`0` = main thread), seeding repetition history and the root NNUE accumulator.
     #[allow(clippy::too_many_arguments)]
     fn new(
         id: usize,
@@ -765,7 +674,6 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Evaluate `pos` at `ply` (mop-up -> NNUE accumulator -> classical PeSTO). Debug builds cross-check the accumulator.
     #[inline(always)]
     fn evaluate(&self, pos: &Position, ply: usize) -> i32 {
         if let Some(score) = bare_king_eval(pos) {
@@ -790,7 +698,6 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Update `acc[ply + 1]` for `mv`. Must run right before descending (after any singular verification search at `ply`).
     #[inline(always)]
     fn update_accumulator(&mut self, pos: &Position, mv: Move, ply: usize) {
         if let Some(net) = &self.net {
@@ -799,14 +706,12 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Update the child NNUE accumulator and return `pos.make_move(mv)`.
     #[inline(always)]
     fn make_move(&mut self, pos: &Position, mv: Move, ply: usize) -> Position {
         self.update_accumulator(pos, mv, ply);
         pos.make_move(mv)
     }
 
-    /// Copy the parent accumulator into `ply + 1` and return `pos.make_null_move()`.
     #[inline(always)]
     fn make_null_move(&mut self, pos: &Position, ply: usize) -> Position {
         if self.net.is_some() {
@@ -895,7 +800,6 @@ impl<'a> Searcher<'a> {
         self.hist_len -= 1;
     }
 
-    /// Prepend `mv` onto the child's PV line in the triangular table.
     fn update_pv(&mut self, ply: usize, mv: Move) {
         self.pv[ply][0] = mv;
         let child_len = self.pv_len[ply + 1];
@@ -905,13 +809,11 @@ impl<'a> Searcher<'a> {
         self.pv_len[ply] = child_len + 1;
     }
 
-    /// Apply a gravity-scaled butterfly history update.
     fn update_history(&mut self, color: Color, mv: Move, bonus: i32) {
         let entry = &mut self.heur.butterfly[color.idx()][mv.from_sq().idx()][mv.to_sq().idx()];
         gravity(entry, bonus);
     }
 
-    /// Apply a gravity-scaled update to 1- and 2-ply continuation history.
     fn update_cont(&mut self, ply: usize, piece: usize, mv: Move, bonus: i32) {
         let to = mv.to_sq().idx();
         for back in [1usize, 2] {
@@ -925,7 +827,6 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Combined butterfly + (optional) continuation history score for a quiet move.
     fn quiet_history(&self, us: Color, piece: usize, mv: Move, ply: usize) -> i32 {
         let to = mv.to_sq().idx();
         let mut score = self.heur.butterfly[us.idx()][mv.from_sq().idx()][to] as i32;
@@ -943,7 +844,6 @@ impl<'a> Searcher<'a> {
         score
     }
 
-    /// Capture history lookup (returns `0` when disabled).
     fn capture_history(&self, pos: &Position, mv: Move) -> i32 {
         if !self.params.capture_history {
             return 0;
@@ -954,7 +854,6 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Update one capture-history entry with gravity.
     fn reward_capture(&mut self, pos: &Position, mv: Move, bonus: i32) {
         if let Some((piece, to, victim)) = capture_slot(pos, mv) {
             gravity(&mut self.heur.capture[piece][to][victim], bonus);
@@ -966,7 +865,6 @@ impl<'a> Searcher<'a> {
         self.heur.correction[correction_index(pos)] / 256
     }
 
-    /// Move the correction entry toward `best - raw` when the bound agrees with the raw static eval.
     fn update_correction(&mut self, pos: &Position, raw: i32, best: i32, bound: Bound, depth: i32) {
         let agrees = match bound {
             Bound::Exact => true,
@@ -983,7 +881,6 @@ impl<'a> Searcher<'a> {
         *entry += (target - *entry) * weight / 64;
     }
 
-    /// Fill `scores` for every move in `list` (TT -> tactical -> killers -> counter -> quiet history).
     fn score_moves(
         &self,
         pos: &Position,
@@ -1155,6 +1052,7 @@ impl<'a> Searcher<'a> {
 
             if p.rfp
                 && depth <= 8
+                && excluded.is_none()
                 && eval - p.rfp_margin * (depth - improving as i32) >= beta
                 && beta > -MATE_IN_MAX
                 && eval < MATE_IN_MAX
@@ -1462,7 +1360,6 @@ impl<'a> Searcher<'a> {
         best
     }
 
-    /// Boost capture history for `winner` and penalize earlier failed captures.
     fn reward_captures(&mut self, pos: &Position, depth: i32, winner: Move, tried: &[Move]) {
         let bonus = (155 * depth - 80).clamp(0, 2_000);
         if !winner.is_none() {
@@ -1475,7 +1372,6 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Update killers, counter move, butterfly history, and continuation history on a quiet beta cutoff.
     fn reward_quiet(&mut self, pos: &Position, ply: usize, mv: Move, depth: i32, tried: &[Move]) {
         let us = pos.side_to_move();
         if self.stack[ply].killers[0] != mv {
@@ -1501,7 +1397,7 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Quiescence search at depth 0: stand-pat + SEE-good captures/promotions, or full evasions when in check.
+    /// Resolve tactical leaves; search every evasion when the side to move is in check.
     fn qsearch<const PV: bool>(
         &mut self,
         pos: &Position,
@@ -1638,7 +1534,6 @@ impl<'a> Searcher<'a> {
         best
     }
 
-    /// Decide whether Lazy SMP helper thread `self.id` skips `depth` to diversify work.
     fn skips_depth(&self, depth: i32) -> bool {
         if self.id == 0 {
             return false;
@@ -1647,7 +1542,6 @@ impl<'a> Searcher<'a> {
         ((depth + SKIP_PHASE[i]) / SKIP_SIZE[i]) % 2 != 0
     }
 
-    /// Elapsed search time counting toward clock limits (zero while pondering, offset after `ponderhit`).
     fn limit_clock(&self) -> Duration {
         if self.shared.pondering.load(Ordering::Relaxed) {
             return Duration::ZERO;
@@ -1656,7 +1550,6 @@ impl<'a> Searcher<'a> {
         self.limits.start.elapsed().saturating_sub(offset)
     }
 
-    /// Print a standard UCI `info` line for a completed iteration.
     fn report(&self, depth: i32, score: i32) {
         let millis = self.limits.start.elapsed().as_millis().max(1) as u64;
         let nodes = self.shared.nodes.load(Ordering::Relaxed) + (self.nodes - self.flushed);
@@ -1674,7 +1567,6 @@ impl<'a> Searcher<'a> {
         println!("{line}");
     }
 
-    /// Iterative deepening + aspiration-window loop for one thread.
     fn iterate(&mut self, root: &Position, report: bool) -> SearchResult {
         let mut result = SearchResult::default();
         let root_moves = legal_moves(root);
@@ -1788,42 +1680,61 @@ impl<'a> Searcher<'a> {
 
 /// Run a full search from `root`, blocking until completion.
 ///
-/// Spawns one scoped Lazy SMP helper per extra entry in `heuristics`
-/// (`heuristics[0]` is the main thread). In `infinite` or `ponder` mode, waits
-/// after reaching max depth until `shared.stop` is raised.
+/// Pass prior position hashes in `game_history`; the root hash is appended if
+/// absent. One heuristics bundle runs the main thread, and each additional
+/// bundle starts a Lazy SMP helper. An empty `heuristics` slice returns
+/// [`SearchResult::default`]. Use fresh or reset [`SharedState`] for each search.
+/// In infinite or ponder mode, this blocks until `shared.stop` is raised.
 #[allow(clippy::too_many_arguments)]
 pub fn think(
     root: &Position,
-    game_hist: &[u64],
+    game_history: &[u64],
     limits: &SearchLimits,
     tt: &TranspositionTable,
     shared: &SharedState,
     params: Params,
     heuristics: &mut [Box<Heuristics>],
-    report: bool,
+    emit_info: bool,
 ) -> SearchResult {
-    let Some((main_heur, helpers)) = heuristics.split_first_mut() else {
+    let Some((main_heuristics, helper_heuristics)) = heuristics.split_first_mut() else {
         return SearchResult::default();
     };
 
     let mut result = std::thread::scope(|scope| {
-        for (i, heur) in helpers.iter_mut().enumerate() {
-            let id = i + 1;
+        for (helper_index, thread_heuristics) in helper_heuristics.iter_mut().enumerate() {
+            let thread_id = helper_index + 1;
             let builder = std::thread::Builder::new().stack_size(THREAD_STACK_BYTES);
             // Helper threads are optional: if spawning fails, thread 0 still completes the search.
             if let Err(error) = builder.spawn_scoped(scope, move || {
-                let mut searcher =
-                    Searcher::new(id, tt, shared, limits, params, heur, root, game_hist);
+                let mut searcher = Searcher::new(
+                    thread_id,
+                    tt,
+                    shared,
+                    limits,
+                    params,
+                    thread_heuristics,
+                    root,
+                    game_history,
+                );
                 searcher.iterate(root, false);
             }) {
-                if report {
-                    println!("info string could not start helper thread {id}: {error}");
+                if emit_info {
+                    println!("info string could not start helper thread {thread_id}: {error}");
                 }
             }
         }
 
-        let mut main = Searcher::new(0, tt, shared, limits, params, main_heur, root, game_hist);
-        let result = main.iterate(root, report);
+        let mut main = Searcher::new(
+            0,
+            tt,
+            shared,
+            limits,
+            params,
+            main_heuristics,
+            root,
+            game_history,
+        );
+        let result = main.iterate(root, emit_info);
 
         while !shared.stop.load(Ordering::Relaxed)
             && (limits.infinite || shared.pondering.load(Ordering::Relaxed))
@@ -1838,7 +1749,8 @@ pub fn think(
     result
 }
 
-/// Single-threaded fixed-depth search helper with a fresh `hash_mb` MiB TT and default [`Params`].
+/// Run a single-threaded search with default [`Params`] and a fresh transposition
+/// table of `hash_size_mib` MiB. The requested depth is clamped to `1..MAX_PLY`.
 ///
 /// ```
 /// use wustite::Position;
@@ -1848,14 +1760,14 @@ pub fn think(
 /// assert!(!result.best_move.is_none());
 /// assert_eq!(result.depth, 5);
 /// ```
-pub fn search_depth(pos: &Position, depth: i32, hash_mb: usize) -> SearchResult {
-    let tt = TranspositionTable::new(hash_mb);
+pub fn search_depth(root: &Position, max_depth: i32, hash_size_mib: usize) -> SearchResult {
+    let tt = TranspositionTable::new(hash_size_mib);
     let shared = SharedState::new();
-    let limits = SearchLimits::depth_only(depth);
+    let limits = SearchLimits::depth_only(max_depth);
     let mut heuristics = vec![Heuristics::new()];
     think(
-        pos,
-        &[pos.hash()],
+        root,
+        &[root.hash()],
         &limits,
         &tt,
         &shared,

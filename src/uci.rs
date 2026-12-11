@@ -1,63 +1,18 @@
 //! Universal Chess Interface (UCI) front end.
 //!
-//! [`run`] reads UCI commands from stdin and prints responses to stdout. It is
-//! what the `wustite` binary runs when invoked with no arguments.
+//! [`run`] reads commands from stdin and writes protocol responses to stdout.
+//! The `wustite` binary calls it when started without a subcommand.
 //!
-//! # Threading model
+//! Search runs on a worker thread so the input loop can process `stop` and
+//! `ponderhit` while a search is active. Move-ordering history returns to the
+//! input loop when the worker finishes, preserving useful ordering across moves.
 //!
-//! The main UCI thread only reads lines and flips atomic flags—it never runs a
-//! search itself. On `go`, it spawns a search worker (with a 64 MiB stack to
-//! hold the searcher's ply arrays) calling [`think`], which in turn spawns any
-//! Lazy SMP helper threads. That keeps `stop` and `ponderhit` instant even
-//! mid-search. Move-ordering heuristics are moved into the worker at `go` and
-//! returned when the worker is joined so history carries over between moves.
-//!
-//! # Supported commands
-//!
-//! | Command | What it does |
-//! | --- | --- |
-//! | `uci` | Print `id` lines, options, and `uciok` |
-//! | `isready` | Print `readyok` |
-//! | `ucinewgame` | Stop any search, clear TT and heuristics, reset to `startpos` |
-//! | `position startpos [moves ...]` | Load `startpos` and play moves, keeping hashes for repetition checks |
-//! | `position fen <fen> [moves ...]` | Load a FEN and play moves |
-//! | `go ...` | Start searching (or run `go perft <n>`) |
-//! | `stop` | Abort the active search and emit `bestmove` |
-//! | `ponderhit` | Opponent played the ponder move; start the real clock from now |
-//! | `setoption name <n> [value <v>]` | Change a standard or hidden tuning option |
-//! | `quit` | Stop searching and exit |
-//!
-//! Non-standard debug helpers also work in UCI mode: `d` (print board/FEN/key),
-//! `eval` (static eval), `bench [depth]`, and `go perft <n>`. Unknown commands
-//! are ignored per the UCI spec, and EOF acts like `quit`.
-//!
-//! # Options
-//!
-//! | Name | Type | Default | Range | Description |
-//! | --- | --- | --- | --- | --- |
-//! | `Hash` | spin | `16` | `1..=65536` | TT size in MiB (reallocates on change) |
-//! | `Threads` | spin | `1` | `1..=256` | Lazy SMP worker count |
-//! | `Move Overhead` | spin | `30` | `0..=5000` | Safety buffer in ms deducted per move |
-//! | `Ponder` | check | `false` | | Advertises pondering support to the GUI |
-//! | `UseNNUE` | check | `true` | | Toggle between NNUE and classical PeSTO |
-//! | `EvalFile` | string | `<internal>` | | Path to a `.nnue` file, or `<internal>` |
-//! | `SyzygyPath` | string | `<empty>` | | Folder of Syzygy `.rtbw`/`.rtbz` files (`syzygy` feature only) |
-//! | `Clear Hash` | button | | | Wipe the transposition table |
-//!
-//! Option names are case-insensitive. Every search flag and margin in [`Params`]
-//! can also be set via `setoption` with an integer (`0` = off, non-zero = on),
-//! e.g. `setoption name NMP value 0`. Normal builds don't list them in `uci`.
-//! Builds with the `tune` Cargo feature do, because match runners such as
-//! fastchess only send options that the engine lists.
-//!
-//! # Example session
+//! # Examples
 //!
 //! ```text
 //! > uci
 //! < id name Wustite <version>
 //! < id author Taheem
-//! < option name Hash type spin default 16 min 1 max 65536
-//! < ...
 //! < uciok
 //! > isready
 //! < readyok
@@ -94,43 +49,41 @@ const MAX_HASH_MB: usize = 65_536;
 /// Upper bound for the `Threads` option.
 const MAX_THREADS: usize = 256;
 
-/// Persistent UCI session state (board, game hashes, TT, atomics, options, and active worker handle).
 struct Engine {
-    pos: Position,
-    game_hist: Vec<u64>,
-    tt: Arc<TranspositionTable>,
-    shared: Arc<SharedState>,
+    position: Position,
+    game_history: Vec<u64>,
+    transposition_table: Arc<TranspositionTable>,
+    shared_state: Arc<SharedState>,
     heuristics: Vec<Box<Heuristics>>,
-    threads: usize,
-    overhead_ms: u64,
+    thread_count: usize,
+    move_overhead_ms: u64,
     params: Params,
-    worker: Option<JoinHandle<Vec<Box<Heuristics>>>>,
-    infinite: bool,
-    search_start: Instant,
+    search_worker: Option<JoinHandle<Vec<Box<Heuristics>>>>,
+    infinite_search: bool,
+    search_started_at: Instant,
 }
 
 impl Engine {
-    /// Initialize an engine at `startpos` with default UCI options.
     fn new() -> Engine {
-        let pos = Position::startpos();
+        let position = Position::startpos();
         Engine {
-            game_hist: vec![pos.hash()],
-            pos,
-            tt: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
-            shared: Arc::new(SharedState::new()),
+            game_history: vec![position.hash()],
+            position,
+            transposition_table: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
+            shared_state: Arc::new(SharedState::new()),
             heuristics: vec![Heuristics::new()],
-            threads: 1,
-            overhead_ms: 30,
+            thread_count: 1,
+            move_overhead_ms: 30,
             params: Params::default(),
-            worker: None,
-            infinite: false,
-            search_start: Instant::now(),
+            search_worker: None,
+            infinite_search: false,
+            search_started_at: Instant::now(),
         }
     }
 
     /// Wait for the search worker to exit and reclaim its heuristics (recreating them if it panicked).
     fn join_worker(&mut self) {
-        if let Some(handle) = self.worker.take() {
+        if let Some(handle) = self.search_worker.take() {
             match handle.join() {
                 Ok(heuristics) => self.heuristics = heuristics,
                 Err(_) => self.heuristics = vec![Heuristics::new()],
@@ -140,19 +93,19 @@ impl Engine {
 
     /// Signal the active search to stop, clear pondering, and join the worker.
     fn stop_search(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.pondering.store(false, Ordering::Relaxed);
+        self.shared_state.stop.store(true, Ordering::Relaxed);
+        self.shared_state.pondering.store(false, Ordering::Relaxed);
         self.join_worker();
     }
 
     /// Credit elapsed ponder time into `ponder_offset_ms` and hand control to the normal clock.
     fn ponder_hit(&mut self) {
-        if self.shared.pondering.load(Ordering::Relaxed) {
-            let offset = self.search_start.elapsed().as_millis() as u64;
-            self.shared
+        if self.shared_state.pondering.load(Ordering::Relaxed) {
+            let offset = self.search_started_at.elapsed().as_millis() as u64;
+            self.shared_state
                 .ponder_offset_ms
                 .store(offset, Ordering::Relaxed);
-            self.shared.pondering.store(false, Ordering::Relaxed);
+            self.shared_state.pondering.store(false, Ordering::Relaxed);
         }
     }
 
@@ -167,12 +120,12 @@ impl Engine {
             "isready" => println!("readyok"),
             "ucinewgame" => {
                 self.stop_search();
-                self.tt.clear();
+                self.transposition_table.clear();
                 for heur in &mut self.heuristics {
                     heur.clear();
                 }
-                self.pos = Position::startpos();
-                self.game_hist = vec![self.pos.hash()];
+                self.position = Position::startpos();
+                self.game_history = vec![self.position.hash()];
             }
             "position" => {
                 self.join_worker();
@@ -180,12 +133,12 @@ impl Engine {
             }
             "go" => self.go(rest),
             "stop" => {
-                self.shared.stop.store(true, Ordering::Relaxed);
-                self.shared.pondering.store(false, Ordering::Relaxed);
+                self.shared_state.stop.store(true, Ordering::Relaxed);
+                self.shared_state.pondering.store(false, Ordering::Relaxed);
             }
             "ponderhit" => self.ponder_hit(),
             "setoption" => self.setoption(rest),
-            "d" => println!("{}", self.pos),
+            "d" => println!("{}", self.position),
             "eval" => println!("static eval {}", self.static_eval()),
             "bench" => {
                 let depth = rest.first().and_then(|d| d.parse().ok()).unwrap_or(10);
@@ -205,22 +158,20 @@ impl Engine {
         true
     }
 
-    /// Compute static eval for the `eval` debug command (mop-up -> NNUE -> PeSTO).
     fn static_eval(&self) -> i32 {
-        if let Some(score) = bare_king_eval(&self.pos) {
+        if let Some(score) = bare_king_eval(&self.position) {
             return score;
         }
         if self.params.nnue {
             if let Some(net) = nnue::current() {
                 let mut acc = nnue::Accumulator::default();
-                nnue::refresh(&net, &mut acc, &self.pos);
-                return nnue::evaluate(&net, &acc, self.pos.side_to_move());
+                nnue::refresh(&net, &mut acc, &self.position);
+                return nnue::evaluate(&net, &acc, self.position.side_to_move());
             }
         }
-        evaluate(&self.pos)
+        evaluate(&self.position)
     }
 
-    /// Print engine identity, declared options, and `uciok`.
     fn uci(&self) {
         println!("id name Wustite {}", env!("CARGO_PKG_VERSION"));
         println!("id author Taheem");
@@ -248,7 +199,7 @@ impl Engine {
 
     /// Parse `position startpos|fen ... [moves ...]` and record position hashes for repetition checks.
     fn position(&mut self, tokens: &[&str]) {
-        let (mut pos, index) = match tokens.first() {
+        let (mut position, moves_start_index) = match tokens.first() {
             Some(&"startpos") => (Position::startpos(), 1),
             Some(&"fen") => {
                 let end = tokens
@@ -256,7 +207,7 @@ impl Engine {
                     .position(|&t| t == "moves")
                     .unwrap_or(tokens.len());
                 match Position::from_fen(&tokens[1..end].join(" ")) {
-                    Ok(pos) => (pos, end),
+                    Ok(position) => (position, end),
                     Err(error) => {
                         println!("info string {error}");
                         return;
@@ -266,81 +217,84 @@ impl Engine {
             _ => return,
         };
 
-        let mut hist = vec![pos.hash()];
-        if tokens.get(index) == Some(&"moves") {
-            for text in &tokens[index + 1..] {
-                match parse_move(&pos, text) {
-                    Some(mv) => {
-                        pos = pos.make_move(mv);
-                        hist.push(pos.hash());
+        let mut move_history = vec![position.hash()];
+        if tokens.get(moves_start_index) == Some(&"moves") {
+            for uci_move in &tokens[moves_start_index + 1..] {
+                match parse_move(&position, uci_move) {
+                    Some(chess_move) => {
+                        position = position.make_move(chess_move);
+                        move_history.push(position.hash());
                     }
                     None => {
-                        println!("info string illegal move {text}");
+                        println!("info string illegal move {uci_move}");
                         break;
                     }
                 }
             }
         }
-        self.pos = pos;
-        self.game_hist = hist;
+        self.position = position;
+        self.game_history = move_history;
     }
 
-    /// Handle `go perft` inline, or spawn a background search thread for normal/ponder searches.
     fn go(&mut self, tokens: &[&str]) {
         self.join_worker();
-        let go = GoParams::parse(tokens);
+        let go_params = GoParams::parse(tokens);
 
-        if let Some(depth) = go.perft {
-            let start = Instant::now();
-            let rows = divide(&self.pos, depth);
-            let mut total = 0u64;
-            for (mv, nodes) in &rows {
-                println!("{mv}: {nodes}");
-                total += nodes;
+        if let Some(perft_depth) = go_params.perft {
+            let started_at = Instant::now();
+            let rows = divide(&self.position, perft_depth);
+            let mut total_nodes = 0u64;
+            for (chess_move, node_count) in &rows {
+                println!("{chess_move}: {node_count}");
+                total_nodes += node_count;
             }
-            let millis = start.elapsed().as_millis().max(1) as u64;
-            println!("\nNodes searched: {total}");
-            println!("info string perft {depth} time {millis} ms");
+            let elapsed_ms = started_at.elapsed().as_millis().max(1) as u64;
+            println!("\nNodes searched: {total_nodes}");
+            println!("info string perft {perft_depth} time {elapsed_ms} ms");
             return;
         }
 
-        self.shared.stop.store(false, Ordering::Relaxed);
-        self.shared.nodes.store(0, Ordering::Relaxed);
-        self.shared.ponder_offset_ms.store(0, Ordering::Relaxed);
-        self.shared.pondering.store(go.ponder, Ordering::Relaxed);
-        self.tt.new_search();
+        self.shared_state.stop.store(false, Ordering::Relaxed);
+        self.shared_state.nodes.store(0, Ordering::Relaxed);
+        self.shared_state
+            .ponder_offset_ms
+            .store(0, Ordering::Relaxed);
+        self.shared_state
+            .pondering
+            .store(go_params.ponder, Ordering::Relaxed);
+        self.transposition_table.new_search();
 
-        self.search_start = Instant::now();
+        self.search_started_at = Instant::now();
         let limits = build_limits(
-            &go,
-            self.pos.side_to_move(),
-            self.overhead_ms,
-            self.search_start,
+            &go_params,
+            self.position.side_to_move(),
+            self.move_overhead_ms,
+            self.search_started_at,
         );
-        self.infinite = limits.infinite || go.ponder;
+        self.infinite_search = limits.infinite || go_params.ponder;
 
-        let mut heuristics = std::mem::take(&mut self.heuristics);
-        heuristics.resize_with(self.threads, Heuristics::new);
-        heuristics.truncate(self.threads);
+        let mut thread_heuristics = std::mem::take(&mut self.heuristics);
+        thread_heuristics.resize_with(self.thread_count, Heuristics::new);
+        thread_heuristics.truncate(self.thread_count);
 
-        let pos = self.pos;
-        let hist = self.game_hist.clone();
-        let tt = Arc::clone(&self.tt);
-        let shared = Arc::clone(&self.shared);
+        let root_position = self.position;
+        let game_history = self.game_history.clone();
+        let transposition_table = Arc::clone(&self.transposition_table);
+        let shared_state = Arc::clone(&self.shared_state);
         let params = self.params;
 
         let spawned = std::thread::Builder::new()
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || {
-                let mut heuristics = heuristics;
+                let mut thread_heuristics = thread_heuristics;
                 let result = think(
-                    &pos,
-                    &hist,
+                    &root_position,
+                    &game_history,
                     &limits,
-                    &tt,
-                    &shared,
+                    &transposition_table,
+                    &shared_state,
                     params,
-                    &mut heuristics,
+                    &mut thread_heuristics,
                     true,
                 );
                 if result.best_move.is_none() {
@@ -353,11 +307,11 @@ impl Engine {
                         result.best_move, result.ponder_move
                     );
                 }
-                heuristics
+                thread_heuristics
             });
 
         match spawned {
-            Ok(handle) => self.worker = Some(handle),
+            Ok(handle) => self.search_worker = Some(handle),
             Err(error) => {
                 println!("info string could not start search thread: {error}");
                 self.heuristics = vec![Heuristics::new()];
@@ -367,53 +321,56 @@ impl Engine {
 
     /// Apply standard UCI options directly, forwarding unknown integer options to [`Params::set`].
     fn setoption(&mut self, tokens: &[&str]) {
-        let value_at = tokens.iter().position(|&t| t.eq_ignore_ascii_case("value"));
-        let name_end = value_at.unwrap_or(tokens.len());
-        let name_start = usize::from(
+        let value_index = tokens
+            .iter()
+            .position(|&token| token.eq_ignore_ascii_case("value"));
+        let name_end_index = value_index.unwrap_or(tokens.len());
+        let name_start_index = usize::from(
             tokens
                 .first()
-                .is_some_and(|t| t.eq_ignore_ascii_case("name")),
+                .is_some_and(|token| token.eq_ignore_ascii_case("name")),
         );
-        let name = tokens[name_start.min(name_end)..name_end]
+        let option_name = tokens[name_start_index.min(name_end_index)..name_end_index]
             .join(" ")
             .to_ascii_lowercase();
-        let value = value_at
-            .map(|i| tokens[i + 1..].join(" "))
+        let option_value = value_index
+            .map(|index| tokens[index + 1..].join(" "))
             .unwrap_or_default();
 
-        match name.as_str() {
+        match option_name.as_str() {
             "hash" => {
-                if let Ok(mb) = value.parse::<usize>() {
+                if let Ok(megabytes) = option_value.parse::<usize>() {
                     self.stop_search();
-                    self.tt = Arc::new(TranspositionTable::new(mb.clamp(1, MAX_HASH_MB)));
+                    self.transposition_table =
+                        Arc::new(TranspositionTable::new(megabytes.clamp(1, MAX_HASH_MB)));
                 }
             }
             "threads" => {
-                if let Ok(count) = value.parse::<usize>() {
-                    self.threads = count.clamp(1, MAX_THREADS);
+                if let Ok(thread_count) = option_value.parse::<usize>() {
+                    self.thread_count = thread_count.clamp(1, MAX_THREADS);
                 }
             }
             "move overhead" => {
-                if let Ok(ms) = value.parse::<u64>() {
-                    self.overhead_ms = ms.min(5000);
+                if let Ok(overhead_ms) = option_value.parse::<u64>() {
+                    self.move_overhead_ms = overhead_ms.min(5000);
                 }
             }
             "ponder" => {}
             "usennue" => {
-                let on = matches!(value.to_ascii_lowercase().as_str(), "true" | "1");
+                let enabled = matches!(option_value.to_ascii_lowercase().as_str(), "true" | "1");
                 self.stop_search();
-                self.params.nnue = on;
-                self.tt.clear();
+                self.params.nnue = enabled;
+                self.transposition_table.clear();
             }
             "evalfile" => {
                 self.stop_search();
-                let result = if value.is_empty() || value == "<internal>" {
+                let result = if option_value.is_empty() || option_value == "<internal>" {
                     nnue::load_embedded()
                 } else {
-                    nnue::load_file(&value)
+                    nnue::load_file(&option_value)
                 };
                 match result {
-                    Ok(()) => self.tt.clear(),
+                    Ok(()) => self.transposition_table.clear(),
                     Err(error) => println!("info string could not load network: {error}"),
                 }
             }
@@ -421,8 +378,8 @@ impl Engine {
                 self.stop_search();
                 #[cfg(feature = "syzygy")]
                 {
-                    if !crate::syzygy::set_path(&value) {
-                        println!("info string could not read Syzygy path {value}");
+                    if !crate::syzygy::set_path(&option_value) {
+                        println!("info string could not read Syzygy path {option_value}");
                     }
                 }
                 #[cfg(not(feature = "syzygy"))]
@@ -432,11 +389,14 @@ impl Engine {
             }
             "clear hash" => {
                 self.stop_search();
-                self.tt.clear();
+                self.transposition_table.clear();
             }
-            other => {
-                let compact: String = other.chars().filter(|c| !c.is_whitespace()).collect();
-                if let Ok(number) = value.parse::<i32>() {
+            option_name => {
+                let compact: String = option_name
+                    .chars()
+                    .filter(|character| !character.is_whitespace())
+                    .collect();
+                if let Ok(number) = option_value.parse::<i32>() {
                     self.params.set(&compact, number);
                 }
             }
@@ -460,9 +420,12 @@ pub fn run() {
             return;
         }
     }
-    if engine.infinite {
-        engine.shared.stop.store(true, Ordering::Relaxed);
-        engine.shared.pondering.store(false, Ordering::Relaxed);
+    if engine.infinite_search {
+        engine.shared_state.stop.store(true, Ordering::Relaxed);
+        engine
+            .shared_state
+            .pondering
+            .store(false, Ordering::Relaxed);
     }
     engine.join_worker();
 }

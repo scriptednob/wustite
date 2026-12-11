@@ -2,6 +2,7 @@
 //!
 //! [`generate`] only writes legal moves into a stack-allocated [`MoveList`], so
 //! the search never has to make-and-reject illegal pseudo-legal moves.
+//! Squares follow the crate's `a1 = 0` through `h8 = 63` indexing convention.
 //!
 //! # How legality is checked up front
 //!
@@ -20,9 +21,11 @@
 //! 6. Castling checks rights, empty squares, and non-attacked king transit
 //!    squares (skipped completely while in check).
 //!
-//! `const MODE: u8` lets the compiler emit three stripped-down variants:
+//! `const MODE: u8` lets the compiler emit three specialized variants:
 //! [`GEN_ALL`], [`GEN_TACTICAL`] (captures, en passant, and all promotions),
 //! and [`GEN_QUIET`].
+//!
+//! # Examples
 //!
 //! ```
 //! use wustite::Position;
@@ -53,7 +56,7 @@ use crate::board::{
 };
 use crate::types::{Color, Move, PieceType, Square, flag};
 
-/// Fixed capacity of [`MoveList`] (the max legal moves in any reachable position is 218).
+/// Fixed capacity of [`MoveList`]. Chess positions have at most 218 legal moves.
 pub const MAX_MOVES: usize = 256;
 
 /// Generate every legal move.
@@ -87,7 +90,7 @@ pub struct MoveList {
 }
 
 impl MoveList {
-    /// Create an empty move list.
+    /// Creates an empty list with capacity [`MAX_MOVES`].
     #[inline(always)]
     pub const fn new() -> MoveList {
         MoveList {
@@ -96,14 +99,18 @@ impl MoveList {
         }
     }
 
-    /// Append a move. Panics if the list already has [`MAX_MOVES`] entries.
+    /// Append a move.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the list already contains [`MAX_MOVES`] moves.
     #[inline(always)]
     pub fn push(&mut self, mv: Move) {
         self.moves[self.len] = mv;
         self.len += 1;
     }
 
-    /// Reset the length to zero without zeroing the array.
+    /// Resets the logical length without zeroing the backing array.
     #[inline(always)]
     pub fn clear(&mut self) {
         self.len = 0;
@@ -164,15 +171,14 @@ pub fn legal_moves(pos: &Position) -> MoveList {
 /// assert!(parse_move(&pos, "g1f3").is_some());
 /// assert!(parse_move(&pos, "e2e5").is_none());
 /// ```
-pub fn parse_move(pos: &Position, text: &str) -> Option<Move> {
-    let text = text.trim();
+pub fn parse_move(pos: &Position, uci_move: &str) -> Option<Move> {
+    let uci_move = uci_move.trim();
     legal_moves(pos)
         .iter()
         .copied()
-        .find(|mv| mv.to_string() == text)
+        .find(|mv| mv.to_string() == uci_move)
 }
 
-/// Push one move per bit in `targets` sharing `from` and `flags`.
 #[inline(always)]
 fn emit(list: &mut MoveList, from: Square, targets: Bitboard, flags: u16) {
     for to in targets {
@@ -180,20 +186,18 @@ fn emit(list: &mut MoveList, from: Square, targets: Bitboard, flags: u16) {
     }
 }
 
-/// Push shifted pawn moves, recovering each origin square as `to - delta`.
 #[inline(always)]
-fn emit_pawn_moves(list: &mut MoveList, targets: Bitboard, delta: i8, flags: u16) {
+fn emit_pawn_moves(list: &mut MoveList, targets: Bitboard, step: i8, flags: u16) {
     for to in targets {
-        list.push(Move::new(to.offset(-delta), to, flags));
+        list.push(Move::new(to.offset(-step), to, flags));
     }
 }
 
-/// Push all four promotion choices (Q, R, B, N) for every square in `targets`.
 #[inline(always)]
-fn emit_promotions(list: &mut MoveList, targets: Bitboard, delta: i8, capture: bool) {
+fn emit_promotions(list: &mut MoveList, targets: Bitboard, step: i8, capture: bool) {
     let extra = if capture { flag::PROMO_CAPTURE_BIT } else { 0 };
     for to in targets {
-        let from = to.offset(-delta);
+        let from = to.offset(-step);
         list.push(Move::new(from, to, flag::PROMO_QUEEN | extra));
         list.push(Move::new(from, to, flag::PROMO_ROOK | extra));
         list.push(Move::new(from, to, flag::PROMO_BISHOP | extra));
@@ -205,6 +209,10 @@ fn emit_promotions(list: &mut MoveList, targets: Bitboard, delta: i8, capture: b
 ///
 /// Does not clear `list` first so callers can combine stages if needed.
 ///
+/// # Panics
+///
+/// Panics if appending the generated moves would exceed [`MAX_MOVES`] entries.
+///
 /// ```
 /// use wustite::{MoveList, Position};
 /// use wustite::movegen::{generate, GEN_ALL};
@@ -215,64 +223,65 @@ fn emit_promotions(list: &mut MoveList, targets: Bitboard, delta: i8, capture: b
 /// assert_eq!(list.len(), 20);
 /// ```
 pub fn generate<const MODE: u8>(pos: &Position, list: &mut MoveList) {
-    let us = pos.side_to_move();
-    let them = us.flip();
-    let king = pos.king_square(us);
-    let occ = pos.occupied();
-    let ours = pos.color_bb(us);
-    let theirs = pos.color_bb(them);
-    let tactical = MODE != GEN_QUIET;
-    let quiet = MODE != GEN_TACTICAL;
-    let checkers = pos.checkers();
+    let side_to_move = pos.side_to_move();
+    let opponent = side_to_move.flip();
+    let king_square = pos.king_square(side_to_move);
+    let occupancy = pos.occupied();
+    let friendly_pieces = pos.color_bb(side_to_move);
+    let enemy_pieces = pos.color_bb(opponent);
+    let include_tactical = MODE != GEN_QUIET;
+    let include_quiet = MODE != GEN_TACTICAL;
+    let checking_pieces = pos.checkers();
 
-    let occ_without_king = occ ^ king.bb();
-    let mut king_targets = king_attacks(king) & !ours;
-    if !tactical {
-        king_targets &= !theirs;
+    let occupancy_without_king = occupancy ^ king_square.bb();
+    let mut king_targets = king_attacks(king_square) & !friendly_pieces;
+    if !include_tactical {
+        king_targets &= !enemy_pieces;
     }
-    if !quiet {
-        king_targets &= theirs;
+    if !include_quiet {
+        king_targets &= enemy_pieces;
     }
-    for to in king_targets {
-        if !pos.attacked_by(to, them, occ_without_king) {
-            let flags = if theirs.contains(to) {
+    for target_square in king_targets {
+        if !pos.attacked_by(target_square, opponent, occupancy_without_king) {
+            let flags = if enemy_pieces.contains(target_square) {
                 flag::CAPTURE
             } else {
                 flag::QUIET
             };
-            list.push(Move::new(king, to, flags));
+            list.push(Move::new(king_square, target_square, flags));
         }
     }
 
-    if checkers.more_than_one() {
+    if checking_pieces.more_than_one() {
         return;
     }
 
-    let diagonal_snipers = (pos.pieces(them, PieceType::Bishop)
-        | pos.pieces(them, PieceType::Queen))
-        & bishop_attacks(king, Bitboard::EMPTY);
-    let straight_snipers = (pos.pieces(them, PieceType::Rook) | pos.pieces(them, PieceType::Queen))
-        & rook_attacks(king, Bitboard::EMPTY);
-    let mut pinned = Bitboard::EMPTY;
-    for sniper in diagonal_snipers | straight_snipers {
-        let blockers = between(king, sniper) & occ;
+    let diagonal_attackers = (pos.pieces(opponent, PieceType::Bishop)
+        | pos.pieces(opponent, PieceType::Queen))
+        & bishop_attacks(king_square, Bitboard::EMPTY);
+    let straight_attackers = (pos.pieces(opponent, PieceType::Rook)
+        | pos.pieces(opponent, PieceType::Queen))
+        & rook_attacks(king_square, Bitboard::EMPTY);
+    let mut pinned_pieces = Bitboard::EMPTY;
+    for attacker in diagonal_attackers | straight_attackers {
+        let blockers = between(king_square, attacker) & occupancy;
         if blockers.any() && !blockers.more_than_one() {
-            pinned |= blockers & ours;
+            pinned_pieces |= blockers & friendly_pieces;
         }
     }
 
-    let target = if checkers.any() {
-        between(king, checkers.lsb()) | checkers
+    let evasion_targets = if checking_pieces.any() {
+        between(king_square, checking_pieces.lsb()) | checking_pieces
     } else {
         Bitboard::FULL
     };
-    let capture_mask = if tactical {
-        theirs & target
+    let capture_targets = if include_tactical {
+        enemy_pieces & evasion_targets
     } else {
         Bitboard::EMPTY
     };
-    let quiet_mask = if quiet {
-        !occ & target
+    let quiet_targets = if include_quiet {
+        !occupancy & evasion_targets
     } else {
         Bitboard::EMPTY
     };
@@ -283,49 +292,70 @@ pub fn generate<const MODE: u8>(pos: &Position, list: &mut MoveList) {
         PieceType::Rook,
         PieceType::Queen,
     ] {
-        for from in pos.pieces(us, piece_type) {
-            let mut destinations = attacks_bb(piece_type, from, occ);
-            if pinned.contains(from) {
-                destinations &= line(king, from);
+        for from in pos.pieces(side_to_move, piece_type) {
+            let mut destinations = attacks_bb(piece_type, from, occupancy);
+            if pinned_pieces.contains(from) {
+                destinations &= line(king_square, from);
             }
-            emit(list, from, destinations & capture_mask, flag::CAPTURE);
-            emit(list, from, destinations & quiet_mask, flag::QUIET);
+            emit(list, from, destinations & capture_targets, flag::CAPTURE);
+            emit(list, from, destinations & quiet_targets, flag::QUIET);
         }
     }
 
-    let pawns = pos.pieces(us, PieceType::Pawn);
-    generate_pawns::<MODE>(us, pawns & !pinned, target, occ, theirs, list);
-    for pawn in pawns & pinned {
-        generate_pawns::<MODE>(us, pawn.bb(), target & line(king, pawn), occ, theirs, list);
+    let pawns = pos.pieces(side_to_move, PieceType::Pawn);
+    generate_pawns::<MODE>(
+        side_to_move,
+        pawns & !pinned_pieces,
+        evasion_targets,
+        occupancy,
+        enemy_pieces,
+        list,
+    );
+    for pawn in pawns & pinned_pieces {
+        generate_pawns::<MODE>(
+            side_to_move,
+            pawn.bb(),
+            evasion_targets & line(king_square, pawn),
+            occupancy,
+            enemy_pieces,
+            list,
+        );
     }
 
-    if tactical {
-        generate_en_passant(pos, us, king, occ, list);
+    if include_tactical {
+        generate_en_passant(pos, side_to_move, king_square, occupancy, list);
     }
-    if quiet && checkers.is_empty() {
-        generate_castling(pos, us, occ, list);
+    if include_quiet && checking_pieces.is_empty() {
+        generate_castling(pos, side_to_move, occupancy, list);
     }
 }
 
-/// Emit bulk-shifted pawn pushes, double pushes, captures, and promotions clipped to `target`.
 #[inline(always)]
 fn generate_pawns<const MODE: u8>(
-    us: Color,
+    side_to_move: Color,
     pawns: Bitboard,
-    target: Bitboard,
-    occ: Bitboard,
-    theirs: Bitboard,
+    target_squares: Bitboard,
+    occupancy: Bitboard,
+    enemy_pieces: Bitboard,
     list: &mut MoveList,
 ) {
     if pawns.is_empty() {
         return;
     }
-    let tactical = MODE != GEN_QUIET;
-    let quiet = MODE != GEN_TACTICAL;
-    let empty = !occ;
+    let include_tactical = MODE != GEN_QUIET;
+    let include_quiet = MODE != GEN_TACTICAL;
+    let empty_squares = !occupancy;
 
-    let (up, left, right, third, last, forward, capture_left, capture_right) = if us == Color::White
-    {
+    let (
+        forward_step,
+        left_capture_step,
+        right_capture_step,
+        double_push_rank,
+        promotion_rank,
+        forward_squares,
+        left_capture_squares,
+        right_capture_squares,
+    ) = if side_to_move == Color::White {
         (
             8i8,
             7i8,
@@ -349,84 +379,124 @@ fn generate_pawns<const MODE: u8>(
         )
     };
 
-    let single = forward & empty;
-    let double = if us == Color::White {
-        (single & third).north() & empty
+    let single_pushes = forward_squares & empty_squares;
+    let double_pushes = if side_to_move == Color::White {
+        (single_pushes & double_push_rank).north() & empty_squares
     } else {
-        (single & third).south() & empty
+        (single_pushes & double_push_rank).south() & empty_squares
     };
 
-    if quiet {
-        emit_pawn_moves(list, single & target & !last, up, flag::QUIET);
-        emit_pawn_moves(list, double & target, 2 * up, flag::DOUBLE_PUSH);
+    if include_quiet {
+        emit_pawn_moves(
+            list,
+            single_pushes & target_squares & !promotion_rank,
+            forward_step,
+            flag::QUIET,
+        );
+        emit_pawn_moves(
+            list,
+            double_pushes & target_squares,
+            2 * forward_step,
+            flag::DOUBLE_PUSH,
+        );
     }
 
-    if tactical {
-        emit_promotions(list, single & target & last, up, false);
+    if include_tactical {
+        emit_promotions(
+            list,
+            single_pushes & target_squares & promotion_rank,
+            forward_step,
+            false,
+        );
 
-        let left_captures = capture_left & theirs & target;
-        let right_captures = capture_right & theirs & target;
-        emit_pawn_moves(list, left_captures & !last, left, flag::CAPTURE);
-        emit_pawn_moves(list, right_captures & !last, right, flag::CAPTURE);
-        emit_promotions(list, left_captures & last, left, true);
-        emit_promotions(list, right_captures & last, right, true);
+        let left_captures = left_capture_squares & enemy_pieces & target_squares;
+        let right_captures = right_capture_squares & enemy_pieces & target_squares;
+        emit_pawn_moves(
+            list,
+            left_captures & !promotion_rank,
+            left_capture_step,
+            flag::CAPTURE,
+        );
+        emit_pawn_moves(
+            list,
+            right_captures & !promotion_rank,
+            right_capture_step,
+            flag::CAPTURE,
+        );
+        emit_promotions(
+            list,
+            left_captures & promotion_rank,
+            left_capture_step,
+            true,
+        );
+        emit_promotions(
+            list,
+            right_captures & promotion_rank,
+            right_capture_step,
+            true,
+        );
     }
 }
 
-/// Emit legal en passant captures, checking post-capture occupancy for horizontal discovered pins.
 fn generate_en_passant(
     pos: &Position,
-    us: Color,
-    king: Square,
-    occ: Bitboard,
+    side_to_move: Color,
+    king_square: Square,
+    occupancy: Bitboard,
     list: &mut MoveList,
 ) {
-    let Some(ep) = pos.ep_square() else {
+    let Some(ep_target) = pos.ep_square() else {
         return;
     };
-    let them = us.flip();
-    let captured = ep.offset(if us == Color::White { -8 } else { 8 });
-    let theirs = pos.color_bb(them);
-    for from in pawn_attacks(them, ep) & pos.pieces(us, PieceType::Pawn) {
-        let occ_after = (occ ^ from.bb() ^ captured.bb()) | ep.bb();
-        let attackers = pos.attackers_to(king, occ_after) & theirs & !captured.bb();
+    let opponent = side_to_move.flip();
+    let captured_pawn = ep_target.offset(if side_to_move == Color::White { -8 } else { 8 });
+    let opponent_pieces = pos.color_bb(opponent);
+    for from in pawn_attacks(opponent, ep_target) & pos.pieces(side_to_move, PieceType::Pawn) {
+        let occupancy_after_capture = (occupancy ^ from.bb() ^ captured_pawn.bb()) | ep_target.bb();
+        let attackers = pos.attackers_to(king_square, occupancy_after_capture)
+            & opponent_pieces
+            & !captured_pawn.bb();
         if attackers.is_empty() {
-            list.push(Move::new(from, ep, flag::EN_PASSANT));
+            list.push(Move::new(from, ep_target, flag::EN_PASSANT));
         }
     }
 }
 
-/// Emit legal kingside/queenside castling moves. Caller ensures we aren't in check.
-fn generate_castling(pos: &Position, us: Color, occ: Bitboard, list: &mut MoveList) {
-    let them = us.flip();
+fn generate_castling(
+    pos: &Position,
+    side_to_move: Color,
+    occupancy: Bitboard,
+    list: &mut MoveList,
+) {
+    let opponent = side_to_move.flip();
     let rights = pos.castling();
-    let (king_side, queen_side, rank) = if us == Color::White {
+    let (king_side, queen_side, home_rank) = if side_to_move == Color::White {
         (WHITE_KING_SIDE, WHITE_QUEEN_SIDE, 0)
     } else {
         (BLACK_KING_SIDE, BLACK_QUEEN_SIDE, 7)
     };
-    let king = Square::new(4, rank);
+    let king_origin = Square::new(4, home_rank);
 
     if rights & king_side != 0 {
-        let f = Square::new(5, rank);
-        let g = Square::new(6, rank);
-        if (occ & (f.bb() | g.bb())).is_empty()
-            && !pos.attacked_by(f, them, occ)
-            && !pos.attacked_by(g, them, occ)
+        let f_square = Square::new(5, home_rank);
+        let g_square = Square::new(6, home_rank);
+        if (occupancy & (f_square.bb() | g_square.bb())).is_empty()
+            && !pos.attacked_by(f_square, opponent, occupancy)
+            && !pos.attacked_by(g_square, opponent, occupancy)
         {
-            list.push(Move::new(king, g, flag::KING_CASTLE));
+            list.push(Move::new(king_origin, g_square, flag::KING_CASTLE));
         }
     }
 
     if rights & queen_side != 0 {
-        let b = Square::new(1, rank);
-        let c = Square::new(2, rank);
-        let d = Square::new(3, rank);
-        if (occ & (b.bb() | c.bb() | d.bb())).is_empty()
-            && !pos.attacked_by(d, them, occ)
-            && !pos.attacked_by(c, them, occ)
+        let b_square = Square::new(1, home_rank);
+        let c_square = Square::new(2, home_rank);
+        let d_square = Square::new(3, home_rank);
+        if (occupancy & (b_square.bb() | c_square.bb() | d_square.bb())).is_empty()
+            && !pos.attacked_by(d_square, opponent, occupancy)
+            && !pos.attacked_by(c_square, opponent, occupancy)
         {
-            list.push(Move::new(king, c, flag::QUEEN_CASTLE));
+            list.push(Move::new(king_origin, c_square, flag::QUEEN_CASTLE));
         }
     }
 }

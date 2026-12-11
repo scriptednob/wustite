@@ -36,6 +36,8 @@
 //! Callers are responsible for converting mate scores to/from node-relative
 //! distance before storing or using them (see [`crate::search`]).
 //!
+//! # Examples
+//!
 //! ```
 //! use wustite::Move;
 //! use wustite::tt::{Bound, TranspositionTable};
@@ -70,7 +72,6 @@ pub enum Bound {
 }
 
 impl Bound {
-    /// Decode the 2-bit bound tag from a packed word.
     #[inline(always)]
     fn from_bits(bits: u64) -> Bound {
         match bits & 3 {
@@ -144,7 +145,6 @@ fn pack(mv: Move, score: i32, eval: i32, depth: i32, bound: Bound, age: u8) -> u
         | (((age & 63) as u64) << 58)
 }
 
-/// Unpack a 64-bit data word into `(TtEntry, age)`.
 fn unpack(data: u64) -> (TtEntry, u8) {
     let entry = TtEntry {
         mv: Move::from_raw(data as u16),
@@ -187,7 +187,12 @@ pub struct TranspositionTable {
 }
 
 impl TranspositionTable {
-    /// Allocate a zeroed table of roughly `megabytes` MiB (clamped to at least 1 MiB).
+    /// Allocate a zeroed table of roughly `megabytes` MiB, with a 1 MiB minimum.
+    ///
+    /// # Panics
+    ///
+    /// Panics if byte-size arithmetic overflows or the vector capacity exceeds
+    /// platform limits.
     pub fn new(megabytes: usize) -> TranspositionTable {
         let count = (megabytes.max(1) * 1024 * 1024 / core::mem::size_of::<Bucket>()).max(1);
         let mut buckets = Vec::with_capacity(count);
@@ -209,13 +214,14 @@ impl TranspositionTable {
         self.age.store(0, Ordering::Relaxed);
     }
 
-    /// Increment the 6-bit generation counter once per `go` so stale entries age out.
+    /// Advance the 6-bit generation once before a search so stale entries age out.
+    ///
+    /// Call this once from the coordinating thread before search workers start.
     pub fn new_search(&self) {
-        let next = (self.age.load(Ordering::Relaxed) + 1) & 63;
-        self.age.store(next, Ordering::Relaxed);
+        let next_age = (self.age.load(Ordering::Relaxed) + 1) & 63;
+        self.age.store(next_age, Ordering::Relaxed);
     }
 
-    /// Map a 64-bit hash onto `0..buckets.len()` via multiply-shift.
     #[inline(always)]
     fn index(&self, key: u64) -> usize {
         ((key as u128 * self.buckets.len() as u128) >> 64) as usize
@@ -252,7 +258,9 @@ impl TranspositionTable {
         None
     }
 
-    /// Insert or update an entry for `key`, preserving any existing move if `mv` is [`Move::NONE`].
+    /// Insert or update a result for `key`, preserving an existing move when
+    /// `best_move` is [`Move::NONE`]. Depth is clamped to `0..=255`. `score` and
+    /// `static_eval` must fit in `i16`; the packed entry stores them at that width.
     ///
     /// ```
     /// use wustite::Move;
@@ -262,39 +270,65 @@ impl TranspositionTable {
     /// tt.store(7, Move::NONE, 10, 0, 3, Bound::Lower);
     /// assert_eq!(tt.probe(7).unwrap().bound, Bound::Lower);
     /// ```
-    pub fn store(&self, key: u64, mv: Move, score: i32, eval: i32, depth: i32, bound: Bound) {
+    pub fn store(
+        &self,
+        key: u64,
+        best_move: Move,
+        score: i32,
+        static_eval: i32,
+        search_depth: i32,
+        bound: Bound,
+    ) {
         let bucket = &self.buckets[self.index(key)];
-        let age = self.age.load(Ordering::Relaxed);
-        let mut victim = 0usize;
+        let current_age = self.age.load(Ordering::Relaxed);
+        let mut victim_index = 0usize;
         let mut victim_value = i32::MAX;
 
-        for (i, slot) in bucket.slots.iter().enumerate() {
+        for (slot_index, slot) in bucket.slots.iter().enumerate() {
             let data = slot.data.load(Ordering::Relaxed);
             let check = slot.check.load(Ordering::Relaxed);
             if data == 0 {
-                victim = i;
+                victim_index = slot_index;
                 break;
             }
             let (old, old_age) = unpack(data);
             if check ^ data == key {
-                let kept = if mv.is_none() { old.mv } else { mv };
-                if bound == Bound::Exact || depth + 4 > old.depth || old_age != age {
-                    let packed = pack(kept, score, eval, depth, bound, age);
+                let kept_move = if best_move.is_none() {
+                    old.mv
+                } else {
+                    best_move
+                };
+                if bound == Bound::Exact || search_depth + 4 > old.depth || old_age != current_age {
+                    let packed = pack(
+                        kept_move,
+                        score,
+                        static_eval,
+                        search_depth,
+                        bound,
+                        current_age,
+                    );
                     slot.data.store(packed, Ordering::Relaxed);
                     slot.check.store(packed ^ key, Ordering::Relaxed);
                 }
                 return;
             }
-            let relative_age = ((64 + age - old_age) & 63) as i32;
+            let relative_age = ((64 + current_age - old_age) & 63) as i32;
             let value = old.depth - 8 * relative_age;
             if value < victim_value {
                 victim_value = value;
-                victim = i;
+                victim_index = slot_index;
             }
         }
 
-        let packed = pack(mv, score, eval, depth, bound, age);
-        let slot = &bucket.slots[victim];
+        let packed = pack(
+            best_move,
+            score,
+            static_eval,
+            search_depth,
+            bound,
+            current_age,
+        );
+        let slot = &bucket.slots[victim_index];
         slot.data.store(packed, Ordering::Relaxed);
         slot.check.store(packed ^ key, Ordering::Relaxed);
     }
@@ -302,16 +336,16 @@ impl TranspositionTable {
     /// Approximate fill rate in permille (`0..=1000`) for UCI `hashfull`, sampled over the first 250 buckets.
     pub fn hashfull(&self) -> usize {
         let age = self.age.load(Ordering::Relaxed);
-        let sample = self.buckets.len().min(250);
-        let mut used = 0usize;
-        for bucket in &self.buckets[..sample] {
+        let sampled_buckets = self.buckets.len().min(250);
+        let mut used_slots = 0usize;
+        for bucket in &self.buckets[..sampled_buckets] {
             for slot in &bucket.slots {
                 let data = slot.data.load(Ordering::Relaxed);
                 if data != 0 && unpack(data).1 == age {
-                    used += 1;
+                    used_slots += 1;
                 }
             }
         }
-        used * 1000 / (sample * 4)
+        used_slots * 1000 / (sampled_buckets * 4)
     }
 }

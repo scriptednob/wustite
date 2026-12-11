@@ -1,14 +1,23 @@
 //! Syzygy endgame tablebase probing (WDL and DTZ), enabled by the `syzygy` feature.
 //!
-//! Tables are read from a directory of `.rtbw` (WDL) and `.rtbz` (DTZ) files and
-//! shared by every search thread. Probing is skipped when the position has castling
-//! rights, an en passant square, or more pieces than the loaded tables cover, and
-//! when the WDL result is ambiguous because the 50-move rule could change the
-//! outcome. In each of those cases the search falls back to the network.
+//! Tables are loaded from `.rtbw` (WDL) and `.rtbz` (DTZ) files and shared by all
+//! search threads. Probes use side-to-move results; search scores apply DTZ in
+//! plies and remain below mate scores. Castling rights, en passant, unsupported
+//! material, or ambiguous WDL prevent a WDL answer. Search scoring also needs
+//! DTZ data, so missing distance data falls back to the normal evaluator.
 //!
 //! The loaded tables live in a process-wide slot, so `setoption name SyzygyPath`
 //! replaces them for every search thread at once. Call [`set_path`] to configure
 //! the folder, [`root_probe`] at the search root, and [`tb_score`] inside search.
+//!
+//! # Examples
+//!
+//! ```
+//! use wustite::{Position, syzygy};
+//!
+//! assert!(syzygy::set_path(""));
+//! assert_eq!(syzygy::tb_score(&Position::startpos()), None);
+//! ```
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -36,10 +45,10 @@ pub struct Syzygy {
 }
 
 impl Syzygy {
-    /// Load all `.rtbw` and `.rtbz` tablebase files in `path`.
+    /// Load `.rtbw` and `.rtbz` tablebase files from `path`.
     ///
-    /// Returns `None` if the directory can't be read. An empty directory is not
-    /// an error: the result simply covers no positions.
+    /// Returns `None` if the directory cannot be read. An empty directory loads
+    /// successfully but covers no positions.
     pub fn load(path: &Path) -> Option<Syzygy> {
         let mut tables = Tablebase::new();
         tables.add_directory(path).ok()?;
@@ -61,8 +70,8 @@ impl Syzygy {
     }
 
     fn probe_wdl_chess(&self, chess: &Chess) -> Option<i32> {
-        let wdl = self.tables.probe_wdl(chess).ok()?.unambiguous()?;
-        Some(wdl.signum())
+        let wdl_result = self.tables.probe_wdl(chess).ok()?.unambiguous()?;
+        Some(wdl_result.signum())
     }
 
     /// Probe the win/draw/loss result for `pos`.
@@ -76,17 +85,18 @@ impl Syzygy {
     /// position has more pieces than the loaded tables cover, and when the result is
     /// ambiguous.
     pub fn probe(&self, pos: &Position) -> Option<i32> {
-        let chess = self.to_chess(pos)?;
-        self.probe_wdl_chess(&chess)
+        let chess_position = self.to_chess(pos)?;
+        self.probe_wdl_chess(&chess_position)
     }
 }
 
-/// Load the tables in `path` for every search, or turn tablebases off when `path` is empty.
+/// Replace the active tablebases, or disable them when `path` is empty.
 ///
 /// Returns `false` when the directory can't be read (or the shared slot lock is
-/// poisoned), leaving any previously loaded tables in place.
+/// poisoned), leaving any previously loaded tables in place. A readable empty
+/// directory succeeds but provides no coverage.
 pub fn set_path(path: &str) -> bool {
-    let replacement = if path.is_empty() {
+    let new_tables = if path.is_empty() {
         None
     } else {
         match Syzygy::load(Path::new(path)) {
@@ -94,17 +104,17 @@ pub fn set_path(path: &str) -> bool {
             None => return false,
         }
     };
-    TABLES.write().map(|mut slot| *slot = replacement).is_ok()
+    TABLES.write().map(|mut slot| *slot = new_tables).is_ok()
 }
 
 /// Probe the currently loaded tables for `pos`.
 ///
-/// Returns `None` when no tables are loaded, and otherwise forwards to
-/// [`Syzygy::probe`].
+/// Returns `None` if no tables are loaded, the lock is poisoned, or the position
+/// is not covered with an unambiguous result.
 #[allow(dead_code)]
 pub fn probe_active(pos: &Position) -> Option<i32> {
-    let slot = TABLES.read().ok()?;
-    slot.as_ref()?.probe(pos)
+    let active_tables = TABLES.read().ok()?;
+    active_tables.as_ref()?.probe(pos)
 }
 
 /// Score for the tablebase result of `pos`, in centipawns from the side to move's
@@ -118,36 +128,41 @@ pub fn probe_active(pos: &Position) -> Option<i32> {
 /// The piece count is checked before the probe, so positions with too many pieces
 /// return straight away.
 pub fn tb_score(pos: &Position) -> Option<i32> {
-    let slot = TABLES.read().ok()?;
-    let syzygy = slot.as_ref()?;
-    let parsed = syzygy.to_chess(pos)?;
-    let wdl = syzygy.probe_wdl_chess(&parsed)?;
-    if wdl == 0 {
+    let active_tables = TABLES.read().ok()?;
+    let tablebase = active_tables.as_ref()?;
+    let chess_position = tablebase.to_chess(pos)?;
+    let wdl_result = tablebase.probe_wdl_chess(&chess_position)?;
+    if wdl_result == 0 {
         return Some(0);
     }
-    let plies = syzygy
+    let distance_plies = tablebase
         .tables
-        .probe_dtz(&parsed)
+        .probe_dtz(&chess_position)
         .ok()?
         .ignore_rounding()
         .0
         .abs()
         .min(1000);
-    Some(wdl * (TB_WIN - plies))
+    Some(wdl_result * (TB_WIN - distance_plies))
 }
 
-/// Pick the tablebase's best move for `pos`, if the tables cover it and the result is
-/// a win. Returns the move and `TB_WIN`.
+/// Find a winning tablebase move and return it with score [`TB_WIN`].
+///
+/// Returns `None` for draws and losses, unsupported positions, or unavailable
+/// WDL or best-move data.
 pub fn root_probe(pos: &Position) -> Option<(crate::Move, i32)> {
-    let slot = TABLES.read().ok()?;
-    let syzygy = slot.as_ref()?;
-    let parsed = syzygy.to_chess(pos)?;
-    if syzygy.probe_wdl_chess(&parsed)? <= 0 {
+    let active_tables = TABLES.read().ok()?;
+    let tablebase = active_tables.as_ref()?;
+    let chess_position = tablebase.to_chess(pos)?;
+    if tablebase.probe_wdl_chess(&chess_position)? <= 0 {
         return None;
     }
-    let (best, _) = syzygy.tables.best_move(&parsed).ok()??;
-    let mv = crate::movegen::parse_move(pos, &best.to_uci(CastlingMode::Standard).to_string())?;
-    Some((mv, TB_WIN))
+    let (best_tablebase_move, _) = tablebase.tables.best_move(&chess_position).ok()??;
+    let uci_move = best_tablebase_move
+        .to_uci(CastlingMode::Standard)
+        .to_string();
+    let chess_move = crate::movegen::parse_move(pos, &uci_move)?;
+    Some((chess_move, TB_WIN))
 }
 
 /// Centipawn score for a tablebase win. Chosen below `MATE_IN_MAX` so a tablebase

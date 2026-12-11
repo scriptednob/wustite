@@ -5,23 +5,13 @@
 //! via the `syzygy` feature; build with `--no-default-features` for zero
 //! external crates.
 //!
-//! The crate builds both the `wustite` binary and a library you can call
-//! directly for move generation, perft, static evaluation, or search.
+//! It builds both the `wustite` UCI executable and a library for move generation,
+//! position handling, perft, evaluation, and search.
 //!
-//! ## How a move flows through the engine
+//! Squares use `rank * 8 + file` indexing (`a1 = 0`, `h8 = 63`). Search and
+//! evaluation scores are centipawns from the side-to-move perspective.
 //!
-//! The UCI thread owns stdin and never searches directly. When `position` comes
-//! in, it applies the move list with `make_move` and keeps every position hash
-//! for repetition checks. When `go` arrives, it turns the clock settings into
-//! [`search::SearchLimits`] and spawns a worker thread (with a 64 MiB stack)
-//! running [`search::think`].
-//!
-//! Thread 0 drives iterative deepening and prints `info` lines; any Lazy SMP
-//! helpers search the same root with staggered depth skips. The threads only
-//! share the lockless transposition table and a few atomics, so `stop` and
-//! `ponderhit` are picked up immediately without waiting on a mutex.
-//!
-//! ## Running the binary
+//! # Running
 //!
 //! Point a UCI GUI like Cute Chess, Arena, or En Croissant at the executable:
 //!
@@ -30,11 +20,10 @@
 //! wustite
 //! ```
 //!
-//! See [`uci`] for all supported commands and options. The binary also has CLI
-//! subcommands: `wustite bench`, `wustite perft`, `wustite divide`, and
-//! `wustite suite`.
+//! See [`uci`] for supported commands. The binary also provides `bench`,
+//! `perft`, `divide`, and `suite` subcommands.
 //!
-//! ## Using the library
+//! # Examples
 //!
 //! [`Position`] uses copy-make, so playing moves never mutates the parent and
 //! there's no unmake state to manage:
@@ -59,31 +48,7 @@
 //! println!("best reply: {}", result.best_move);
 //! ```
 //!
-//! For full control over limits, threads, and search flags, use [`search::think`].
-//!
-//! ## Modules
-//!
-//! | Module | What it does |
-//! | --- | --- |
-//! | [`types`] | [`Color`], [`PieceType`], [`Piece`], [`Square`], and the 16-bit [`Move`] |
-//! | [`bitboard`] | `u64` square set [`Bitboard`] with shifts and bit iteration |
-//! | [`attacks`] | Compile-time attack tables (magic bitboards or BMI2 PEXT) and ray geometry |
-//! | [`magic_numbers`] | Precomputed rook and bishop magic multipliers |
-//! | [`zobrist`] | Compile-time Zobrist hashing keys |
-//! | [`board`] | Copy-make [`Position`], incremental hash, and FEN parsing |
-//! | [`movegen`] | Legal-only staged move generation into a fixed [`MoveList`] |
-//! | [`perft`] | Perft, `divide`, and the reference test suite |
-//! | [`eval`] | Classical PeSTO evaluation and bare-king mop-up |
-//! | [`see`] | Static exchange evaluation |
-//! | `syzygy` | Syzygy endgame tablebase loading and probing (behind the `syzygy` feature) |
-//! | [`nnue`] | NNUE inference, incremental accumulators, SIMD kernels, and file I/O |
-//! | [`tt`] | Lockless shared transposition table |
-//! | [`search`] | PVS alpha-beta, iterative deepening, pruning, move ordering, Lazy SMP |
-//! | [`time`] | UCI `go` parsing and soft/hard time budgets |
-//! | [`uci`] | UCI protocol front end |
-//! | [`bench`](mod@bench) | Fixed-depth search benchmark |
-//!
-//! ## Build flags
+//! # Build flags
 //!
 //! * `cargo build --release` gives a portable build (magic bitboards, runtime AVX2 on x86-64, scalar elsewhere).
 //! * `RUSTFLAGS="-C target-cpu=native"` turns on BMI2 `pext` and AVX-512BW (needs Rust 1.89+) where supported.

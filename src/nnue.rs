@@ -43,6 +43,8 @@
 //! The default net (`nets/wustite.nnue`) is compiled into the binary and loaded
 //! lazily into a process-wide slot replaceable with [`load_file`].
 //!
+//! # Examples
+//!
 //! ```
 //! use wustite::{nnue, Position};
 //!
@@ -197,7 +199,11 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
-/// Pack raw quantized weights into the `WNNU` v1 binary format (used by `examples/train.rs`).
+/// Pack quantized weights into the little-endian `WNNU` v1 format.
+///
+/// The slices must contain `INPUTS * HIDDEN`, `HIDDEN`, and `2 * HIDDEN`
+/// values, respectively. This function writes the supplied values as-is;
+/// [`Network::from_bytes`] performs format and output-weight validation.
 pub fn serialize(
     ft_weights: &[i16],
     ft_bias: &[i16],
@@ -218,6 +224,11 @@ pub fn serialize(
 
 impl Network {
     /// Parse and validate a `WNNU` v1 byte buffer into a [`Network`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoadError`] if the byte length, magic, version, dimensions, or
+    /// output-weight range does not match this build's format.
     pub fn from_bytes(bytes: &[u8]) -> Result<Network, LoadError> {
         if bytes.len() < HEADER_BYTES {
             return Err(LoadError::Size {
@@ -283,14 +294,13 @@ impl Network {
         )
     }
 
-    /// Slice of 128 feature-transformer weights for one input feature.
     #[inline(always)]
     fn column(&self, feature: usize) -> &[i16] {
         &self.ft_weights[feature * HIDDEN..(feature + 1) * HIDDEN]
     }
 }
 
-/// Map `(perspective, piece, sq)` to an input index in `0..768`.
+/// Map `(perspective, piece, square)` to an input index in `0..768`.
 ///
 /// Mirrors ranks (`sq ^ 56`) and swaps own/enemy when `perspective == Black` so
 /// one set of weights covers both sides.
@@ -305,134 +315,164 @@ impl Network {
 /// assert!(white_view < INPUTS);
 /// ```
 #[inline(always)]
-pub fn feature_index(perspective: Color, piece: Piece, sq: Square) -> usize {
-    let enemy = usize::from(piece.color() != perspective);
-    let square = sq.idx() ^ (56 * perspective.idx());
-    (enemy * 6 + piece.piece_type().idx()) * 64 + square
+pub fn feature_index(perspective: Color, piece: Piece, square: Square) -> usize {
+    let is_opponent_piece = usize::from(piece.color() != perspective);
+    let perspective_square = square.idx() ^ (56 * perspective.idx());
+    (is_opponent_piece * 6 + piece.piece_type().idx()) * 64 + perspective_square
 }
 
-/// Recompute both perspectives of `acc` from scratch for `pos` (used at the search root).
+/// Recompute both perspective accumulators from `pos`.
+///
+/// Use this when starting a search or when no matching parent accumulator is
+/// available; [`update`] is cheaper when extending a known legal move.
 pub fn refresh(net: &Network, acc: &mut Accumulator, pos: &Position) {
     for perspective in Color::ALL {
-        let v = &mut acc.v[perspective.idx()];
-        *v = net.ft_bias;
-        for sq in pos.occupied() {
-            if let Some(piece) = pos.piece_on(sq) {
-                simd::add_assign(v, net.column(feature_index(perspective, piece, sq)));
+        let perspective_accumulator = &mut acc.v[perspective.idx()];
+        *perspective_accumulator = net.ft_bias;
+        for square in pos.occupied() {
+            if let Some(piece) = pos.piece_on(square) {
+                simd::add_assign(
+                    perspective_accumulator,
+                    net.column(feature_index(perspective, piece, square)),
+                );
             }
         }
     }
 }
 
-/// Scalar-only [`refresh`], used as a reference in tests and debug assertions.
+/// Scalar implementation of [`refresh`], useful for checking SIMD parity.
 pub fn scalar_refresh(net: &Network, acc: &mut Accumulator, pos: &Position) {
     for perspective in Color::ALL {
-        let v = &mut acc.v[perspective.idx()];
-        *v = net.ft_bias;
-        for sq in pos.occupied() {
-            if let Some(piece) = pos.piece_on(sq) {
-                simd::scalar::add_assign(v, net.column(feature_index(perspective, piece, sq)));
+        let perspective_accumulator = &mut acc.v[perspective.idx()];
+        *perspective_accumulator = net.ft_bias;
+        for square in pos.occupied() {
+            if let Some(piece) = pos.piece_on(square) {
+                simd::scalar::add_assign(
+                    perspective_accumulator,
+                    net.column(feature_index(perspective, piece, square)),
+                );
             }
         }
     }
 }
 
-/// Incrementally derive `dst` from parent accumulator `src` for legal move `mv` played on `pos`.
-pub fn update(net: &Network, src: &Accumulator, dst: &mut Accumulator, pos: &Position, mv: Move) {
-    let us = pos.side_to_move();
-    let from = mv.from_sq();
-    let to = mv.to_sq();
-    let Some(piece) = pos.piece_on(from) else {
-        *dst = *src;
+/// Derive the child accumulator for legal move `chess_move` played on `pos`.
+///
+/// `parent_accumulator` must be the accumulator produced for `pos` by [`refresh`] or a prior
+/// [`update`] using the same network. The move must be legal in `pos`.
+pub fn update(
+    net: &Network,
+    parent_accumulator: &Accumulator,
+    child_accumulator: &mut Accumulator,
+    pos: &Position,
+    chess_move: Move,
+) {
+    let side_to_move = pos.side_to_move();
+    let from_square = chess_move.from_sq();
+    let to_square = chess_move.to_sq();
+    let Some(moving_piece) = pos.piece_on(from_square) else {
+        *child_accumulator = *parent_accumulator;
         return;
     };
 
-    let mut removed = [(piece, from); 3];
+    // Fixed buffers cover the moved piece, an optional capture, and a castling rook without heap work.
+    let mut removed_features = [(moving_piece, from_square); 3];
     let mut removed_count = 1;
-    let mut added = [(piece, to); 2];
+    let mut added_features = [(moving_piece, to_square); 2];
     let mut added_count = 1;
 
-    if let Some(promoted) = mv.promotion_piece() {
-        added[0] = (Piece::new(us, promoted), to);
+    if let Some(promoted_type) = chess_move.promotion_piece() {
+        added_features[0] = (Piece::new(side_to_move, promoted_type), to_square);
     }
-    if mv.is_capture() {
-        let captured_sq = if mv.is_en_passant() {
-            to.offset(if us == Color::White { -8 } else { 8 })
+    if chess_move.is_capture() {
+        let captured_square = if chess_move.is_en_passant() {
+            to_square.offset(if side_to_move == Color::White { -8 } else { 8 })
         } else {
-            to
+            to_square
         };
-        if let Some(captured) = pos.piece_on(captured_sq) {
-            removed[removed_count] = (captured, captured_sq);
+        if let Some(captured_piece) = pos.piece_on(captured_square) {
+            removed_features[removed_count] = (captured_piece, captured_square);
             removed_count += 1;
         }
     }
-    if mv.flags() == flag::KING_CASTLE {
-        let rook = Piece::new(us, PieceType::Rook);
-        removed[removed_count] = (rook, to.offset(1));
+    if chess_move.flags() == flag::KING_CASTLE {
+        let rook = Piece::new(side_to_move, PieceType::Rook);
+        removed_features[removed_count] = (rook, to_square.offset(1));
         removed_count += 1;
-        added[added_count] = (rook, to.offset(-1));
+        added_features[added_count] = (rook, to_square.offset(-1));
         added_count += 1;
-    } else if mv.flags() == flag::QUEEN_CASTLE {
-        let rook = Piece::new(us, PieceType::Rook);
-        removed[removed_count] = (rook, to.offset(-2));
+    } else if chess_move.flags() == flag::QUEEN_CASTLE {
+        let rook = Piece::new(side_to_move, PieceType::Rook);
+        removed_features[removed_count] = (rook, to_square.offset(-2));
         removed_count += 1;
-        added[added_count] = (rook, to.offset(1));
+        added_features[added_count] = (rook, to_square.offset(1));
         added_count += 1;
     }
 
     for perspective in Color::ALL {
         let index = perspective.idx();
-        let out = &mut dst.v[index];
-        *out = src.v[index];
-        for &(added_piece, sq) in &added[..added_count] {
-            simd::add_assign(out, net.column(feature_index(perspective, added_piece, sq)));
+        let accumulator = &mut child_accumulator.v[index];
+        *accumulator = parent_accumulator.v[index];
+        for &(piece, square) in &added_features[..added_count] {
+            simd::add_assign(
+                accumulator,
+                net.column(feature_index(perspective, piece, square)),
+            );
         }
-        for &(removed_piece, sq) in &removed[..removed_count] {
+        for &(piece, square) in &removed_features[..removed_count] {
             simd::sub_assign(
-                out,
-                net.column(feature_index(perspective, removed_piece, sq)),
+                accumulator,
+                net.column(feature_index(perspective, piece, square)),
             );
         }
     }
 }
 
-/// Rescale the raw SCReLU dot product and add `out_bias` to produce centipawns.
 #[inline(always)]
 fn finish(net: &Network, sum: i64) -> i32 {
     let hidden = sum / QA as i64 + net.out_bias as i64;
     (hidden * SCALE as i64 / (QA * QB) as i64) as i32
 }
 
-/// Score a position in centipawns from `stm`'s perspective using its up-to-date accumulator.
-pub fn evaluate(net: &Network, acc: &Accumulator, stm: Color) -> i32 {
-    let us = &acc.v[stm.idx()];
-    let them = &acc.v[stm.flip().idx()];
-    let sum = simd::screlu_dot(us, &net.out_weights[..HIDDEN]) as i64
-        + simd::screlu_dot(them, &net.out_weights[HIDDEN..]) as i64;
+/// Score from `side_to_move`'s perspective in centipawns.
+///
+/// `acc` must contain current accumulators for the position being evaluated,
+/// produced by [`refresh`] or [`update`] with `net`.
+pub fn evaluate(net: &Network, acc: &Accumulator, side_to_move: Color) -> i32 {
+    let side_to_move_accumulator = &acc.v[side_to_move.idx()];
+    let opponent_accumulator = &acc.v[side_to_move.flip().idx()];
+    let sum = simd::screlu_dot(side_to_move_accumulator, &net.out_weights[..HIDDEN]) as i64
+        + simd::screlu_dot(opponent_accumulator, &net.out_weights[HIDDEN..]) as i64;
     finish(net, sum)
 }
 
-/// Scalar-only [`evaluate`], used to verify bit-exact SIMD parity in tests.
-pub fn scalar_evaluate(net: &Network, acc: &Accumulator, stm: Color) -> i32 {
-    let us = &acc.v[stm.idx()];
-    let them = &acc.v[stm.flip().idx()];
-    let sum = simd::scalar::screlu_dot(us, &net.out_weights[..HIDDEN]) as i64
-        + simd::scalar::screlu_dot(them, &net.out_weights[HIDDEN..]) as i64;
+/// Scalar implementation of [`evaluate`], useful for checking SIMD parity.
+pub fn scalar_evaluate(net: &Network, acc: &Accumulator, side_to_move: Color) -> i32 {
+    let side_to_move_accumulator = &acc.v[side_to_move.idx()];
+    let opponent_accumulator = &acc.v[side_to_move.flip().idx()];
+    let sum = simd::scalar::screlu_dot(side_to_move_accumulator, &net.out_weights[..HIDDEN]) as i64
+        + simd::scalar::screlu_dot(opponent_accumulator, &net.out_weights[HIDDEN..]) as i64;
     finish(net, sum)
 }
 
-/// Lazily initialized global slot holding the active network.
 fn slot() -> &'static RwLock<Option<Arc<Network>>> {
     static SLOT: OnceLock<RwLock<Option<Arc<Network>>>> = OnceLock::new();
     SLOT.get_or_init(|| RwLock::new(Network::from_bytes(DEFAULT_NET).ok().map(Arc::new)))
 }
 
-/// Grab a handle to the currently active network, if one is loaded.
+/// Clone a handle to the active network, if available.
+///
+/// The built-in network is initialized lazily on the first call. Returns
+/// `None` if loading it failed or the global lock was poisoned.
 pub fn current() -> Option<Arc<Network>> {
     slot().read().ok().and_then(|guard| guard.clone())
 }
 
-/// Swap the active network for future searches (in-flight searches keep their `Arc`).
+/// Replace the active network for future searches.
+///
+/// Searches that already cloned the previous `Arc` continue using that network.
+/// Pass `None` to disable NNUE. If the global lock is poisoned, the replacement
+/// is skipped.
 pub fn set_current(net: Option<Arc<Network>>) {
     if let Ok(mut guard) = slot().write() {
         *guard = net;
@@ -440,13 +480,23 @@ pub fn set_current(net: Option<Arc<Network>>) {
 }
 
 /// Restore the built-in network embedded in the binary.
+///
+/// # Errors
+///
+/// Returns [`LoadError`] if the embedded bytes fail network validation.
 pub fn load_embedded() -> Result<(), LoadError> {
     let net = Network::from_bytes(DEFAULT_NET)?;
     set_current(Some(Arc::new(net)));
     Ok(())
 }
 
-/// Load a `.nnue` file from disk and make it active (leaves the old net untouched on error).
+/// Load a `.nnue` file and make it active only after validation succeeds.
+///
+/// # Errors
+///
+/// Returns [`LoadError::Io`] if reading `path` fails, or another [`LoadError`]
+/// if the file is not a supported network. The active network is unchanged on
+/// failure.
 pub fn load_file(path: &str) -> Result<(), LoadError> {
     let bytes = std::fs::read(path).map_err(|e| LoadError::Io(format!("{path}: {e}")))?;
     let net = Network::from_bytes(&bytes)?;
@@ -459,8 +509,10 @@ pub fn simd_description() -> &'static str {
     simd::description()
 }
 
-/// Vectorized `add_assign`, `sub_assign`, and `screlu_dot` kernels with scalar fallback.
 mod simd {
+    //! Scalar reference and x86 kernels for accumulator updates and SCReLU scoring.
+    //! The public wrappers select only implementations supported by the current CPU.
+
     use super::{HIDDEN, QA};
 
     pub mod scalar {
@@ -468,6 +520,7 @@ mod simd {
 
         pub fn add_assign(dst: &mut [i16; HIDDEN], col: &[i16]) {
             for (d, c) in dst.iter_mut().zip(col) {
+                // Match SIMD's wrapping arithmetic in each 16-bit lane.
                 *d = d.wrapping_add(*c);
             }
         }
@@ -475,6 +528,7 @@ mod simd {
         #[cfg_attr(target_feature = "avx512bw", allow(dead_code))]
         pub fn sub_assign(dst: &mut [i16; HIDDEN], col: &[i16]) {
             for (d, c) in dst.iter_mut().zip(col) {
+                // Keep scalar and SIMD accumulator updates bit-identical.
                 *d = d.wrapping_sub(*c);
             }
         }
@@ -494,6 +548,9 @@ mod simd {
         use super::{HIDDEN, QA};
         use std::arch::x86_64::*;
 
+        /// # Safety
+        ///
+        /// The CPU must support AVX2, and `col` must contain `HIDDEN` elements.
         #[target_feature(enable = "avx2")]
         pub unsafe fn add_assign(dst: &mut [i16; HIDDEN], col: &[i16]) {
             debug_assert_eq!(col.len(), HIDDEN);
@@ -511,6 +568,9 @@ mod simd {
             }
         }
 
+        /// # Safety
+        ///
+        /// The CPU must support AVX2, and `col` must contain `HIDDEN` elements.
         #[target_feature(enable = "avx2")]
         pub unsafe fn sub_assign(dst: &mut [i16; HIDDEN], col: &[i16]) {
             debug_assert_eq!(col.len(), HIDDEN);
@@ -528,6 +588,9 @@ mod simd {
             }
         }
 
+        /// # Safety
+        ///
+        /// The CPU must support AVX2, and `weights` must contain `HIDDEN` elements.
         #[target_feature(enable = "avx2")]
         pub unsafe fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
             debug_assert_eq!(weights.len(), HIDDEN);
@@ -557,6 +620,10 @@ mod simd {
         use super::{HIDDEN, QA};
         use std::arch::x86_64::*;
 
+        /// # Safety
+        ///
+        /// The CPU must support AVX-512F and AVX-512BW, and `col` must contain
+        /// `HIDDEN` elements.
         #[target_feature(enable = "avx512f,avx512bw")]
         pub unsafe fn add_assign(dst: &mut [i16; HIDDEN], col: &[i16]) {
             debug_assert_eq!(col.len(), HIDDEN);
@@ -571,6 +638,10 @@ mod simd {
             }
         }
 
+        /// # Safety
+        ///
+        /// The CPU must support AVX-512F and AVX-512BW, and `col` must contain
+        /// `HIDDEN` elements.
         #[target_feature(enable = "avx512f,avx512bw")]
         pub unsafe fn sub_assign(dst: &mut [i16; HIDDEN], col: &[i16]) {
             debug_assert_eq!(col.len(), HIDDEN);
@@ -585,6 +656,10 @@ mod simd {
             }
         }
 
+        /// # Safety
+        ///
+        /// The CPU must support AVX-512F and AVX-512BW, and `weights` must
+        /// contain `HIDDEN` elements.
         #[target_feature(enable = "avx512f,avx512bw")]
         pub unsafe fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
             debug_assert_eq!(weights.len(), HIDDEN);

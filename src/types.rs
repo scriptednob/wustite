@@ -21,14 +21,16 @@
 //! bits (bit 2 = capture, bit 3 = promotion). All zeros (`a1a1`, quiet) is
 //! reserved for [`Move::NONE`].
 //!
+//! # Examples
+//!
 //! ```
 //! use wustite::{Color, Move, Piece, PieceType, Square};
 //! use wustite::types::flag;
 //!
-//! let mv = Move::new(Square::E2, Square::E4, flag::DOUBLE_PUSH);
-//! assert_eq!(mv.to_string(), "e2e4");
-//! assert!(mv.is_double_push());
-//! assert!(!mv.is_capture());
+//! let chess_move = Move::new(Square::E2, Square::E4, flag::DOUBLE_PUSH);
+//! assert_eq!(chess_move.to_string(), "e2e4");
+//! assert!(chess_move.is_double_push());
+//! assert!(!chess_move.is_capture());
 //!
 //! let white_knight = Piece::new(Color::White, PieceType::Knight);
 //! assert_eq!(white_knight.to_char(), 'N');
@@ -138,10 +140,12 @@ impl PieceType {
 
     /// Convert an index in `0..6` back to a [`PieceType`].
     ///
-    /// Panics if `i >= 6`.
+    /// # Panics
+    ///
+    /// Panics if `index >= 6`.
     #[inline(always)]
-    pub const fn from_idx(i: usize) -> PieceType {
-        Self::ALL[i]
+    pub const fn from_idx(index: usize) -> PieceType {
+        Self::ALL[index]
     }
 }
 
@@ -286,16 +290,20 @@ impl Square {
     /// Total squares on a chessboard.
     pub const COUNT: usize = 64;
 
-    /// Build a square from zero-based `file` (`0..8`) and `rank` (`0..8`). Caller ensures both are in range.
+    /// Build a square from zero-based `file` and `rank` coordinates.
+    ///
+    /// The caller must keep both coordinates in `0..8`; this constructor does
+    /// not check them.
     #[inline(always)]
     pub const fn new(file: u8, rank: u8) -> Square {
         Square(rank * 8 + file)
     }
 
-    /// Wrap a raw square index (`0..64`) without range checking.
+    /// Create a square from a raw index. The caller must ensure `index < 64`;
+    /// this constructor does not check the range.
     #[inline(always)]
-    pub const fn from_idx(i: usize) -> Square {
-        Square(i as u8)
+    pub const fn from_idx(index: usize) -> Square {
+        Square(index as u8)
     }
 
     /// Array index in `0..64`.
@@ -318,6 +326,10 @@ impl Square {
 
     /// Single-bit [`Bitboard`] with only this square set.
     ///
+    /// # Panics
+    ///
+    /// Panics if this square's index is outside `0..64`.
+    ///
     /// ```
     /// use wustite::Square;
     ///
@@ -329,15 +341,17 @@ impl Square {
         Bitboard(1u64 << self.0)
     }
 
-    /// Shift this square by `delta` indices (e.g. `+8` for one rank up). Caller guarantees the target stays on the board.
+    /// Shift by `delta` indices (for example, `+8` moves one rank north).
+    /// The caller must ensure the resulting square stays on the board.
     #[inline(always)]
     pub const fn offset(self, delta: i8) -> Square {
         Square((self.0 as i8 + delta) as u8)
     }
 
-    /// Parse algebraic square notation like `"e4"`, or return `None` if malformed.
-    pub fn parse(text: &str) -> Option<Square> {
-        let bytes = text.as_bytes();
+    /// Parse lowercase algebraic notation like `"e4"`, or return `None` if it
+    /// is not a file `a`–`h` followed by a rank `1`–`8`.
+    pub fn parse(algebraic_square: &str) -> Option<Square> {
+        let bytes = algebraic_square.as_bytes();
         if bytes.len() != 2 {
             return None;
         }
@@ -558,7 +572,10 @@ impl Move {
     /// Empty/missing move sentinel (`0`), printed as `0000`.
     pub const NONE: Move = Move(0);
 
-    /// Pack `from`, `to`, and [`flag`] bits into a `Move`.
+    /// Pack `from`, `to`, and `flags` into a move.
+    ///
+    /// The squares must be valid board squares and `flags` must be one of the
+    /// constants in [`flag`]. This encodes the move but does not check legality.
     #[inline(always)]
     pub const fn new(from: Square, to: Square, flags: u16) -> Move {
         Move(from.0 as u16 | ((to.0 as u16) << 6) | (flags << 12))

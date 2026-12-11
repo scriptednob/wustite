@@ -16,6 +16,9 @@
 //! * **Geometry** ([`between`], [`line`](fn@line)): 64x64 tables for pins and
 //!   check evasions.
 //!
+//! Squares use `rank * 8 + file` indexing (`a1 = 0`, `h8 = 63`), matching the
+//! bit positions in [`Bitboard`].
+//!
 //! ```
 //! use wustite::attacks::{knight_attacks, rook_attacks, between};
 //! use wustite::{Bitboard, Square};
@@ -35,7 +38,7 @@ use crate::bitboard::Bitboard;
 use crate::magic_numbers::{BISHOP_MAGICS, ROOK_MAGICS};
 use crate::types::{Color, PieceType, Square};
 
-/// `true` when compiled for x86-64 with BMI2 so slider lookups use `pext` instead of magic multiplication.
+/// `true` when compiled for x86-64 with BMI2, enabling `pext` slider lookups.
 pub const USE_PEXT: bool = cfg!(all(target_arch = "x86_64", target_feature = "bmi2"));
 
 /// Knight `(file, rank)` jump offsets.
@@ -78,98 +81,95 @@ const ALL_DIRS: [(i8, i8); 8] = [
 const ROOK_TABLE_SIZE: usize = 102_400;
 const BISHOP_TABLE_SIZE: usize = 5_248;
 
-/// Check whether `(file, rank)` lies inside the 8x8 board.
-const fn on_board(file: i8, rank: i8) -> bool {
-    file >= 0 && file < 8 && rank >= 0 && rank < 8
+const fn on_board(file_index: i8, rank_index: i8) -> bool {
+    file_index >= 0 && file_index < 8 && rank_index >= 0 && rank_index < 8
 }
 
-/// Compute fixed-offset attack bits for a single square.
-const fn leaper_attacks(sq: usize, deltas: &[(i8, i8)]) -> u64 {
-    let file = (sq % 8) as i8;
-    let rank = (sq / 8) as i8;
-    let mut out = 0u64;
-    let mut i = 0;
-    while i < deltas.len() {
-        let f = file + deltas[i].0;
-        let r = rank + deltas[i].1;
-        if on_board(f, r) {
-            out |= 1u64 << (r * 8 + f);
+const fn leaper_attacks(square_index: usize, deltas: &[(i8, i8)]) -> u64 {
+    let file = (square_index % 8) as i8;
+    let rank = (square_index / 8) as i8;
+    let mut attacks = 0u64;
+    let mut delta_index = 0;
+    while delta_index < deltas.len() {
+        let target_file = file + deltas[delta_index].0;
+        let target_rank = rank + deltas[delta_index].1;
+        if on_board(target_file, target_rank) {
+            attacks |= 1u64 << (target_rank * 8 + target_file);
         }
-        i += 1;
+        delta_index += 1;
     }
-    out
+    attacks
 }
 
-/// Slow ray-walk reference used to build geometry tables and verify slider lookups in tests.
-const fn ray_attacks(sq: usize, occ: u64, dirs: &[(i8, i8)]) -> u64 {
-    let mut out = 0u64;
-    let mut d = 0;
-    while d < dirs.len() {
-        let mut f = (sq % 8) as i8 + dirs[d].0;
-        let mut r = (sq / 8) as i8 + dirs[d].1;
-        while on_board(f, r) {
-            let bit = 1u64 << (r * 8 + f);
-            out |= bit;
-            if occ & bit != 0 {
+// Keep this reference independent of the slider lookup used by move generation.
+const fn ray_attacks(square_index: usize, occupancy: u64, directions: &[(i8, i8)]) -> u64 {
+    let mut attacks = 0u64;
+    let mut direction_index = 0;
+    while direction_index < directions.len() {
+        let mut file = (square_index % 8) as i8 + directions[direction_index].0;
+        let mut rank = (square_index / 8) as i8 + directions[direction_index].1;
+        while on_board(file, rank) {
+            let bit = 1u64 << (rank * 8 + file);
+            attacks |= bit;
+            if occupancy & bit != 0 {
                 break;
             }
-            f += dirs[d].0;
-            r += dirs[d].1;
+            file += directions[direction_index].0;
+            rank += directions[direction_index].1;
         }
-        d += 1;
+        direction_index += 1;
     }
-    out
+    attacks
 }
 
-/// Relevant blocker mask for a slider on `sq` (excludes board edge squares that can't block further rays).
-const fn slider_mask(sq: usize, dirs: &[(i8, i8)]) -> u64 {
-    let mut out = 0u64;
-    let mut d = 0;
-    while d < dirs.len() {
-        let (dx, dy) = dirs[d];
-        let mut f = (sq % 8) as i8 + dx;
-        let mut r = (sq / 8) as i8 + dy;
-        while on_board(f, r) && on_board(f + dx, r + dy) {
-            out |= 1u64 << (r * 8 + f);
-            f += dx;
-            r += dy;
+const fn slider_mask(square_index: usize, directions: &[(i8, i8)]) -> u64 {
+    let mut mask = 0u64;
+    let mut direction_index = 0;
+    while direction_index < directions.len() {
+        let (file_delta, rank_delta) = directions[direction_index];
+        let mut file = (square_index % 8) as i8 + file_delta;
+        let mut rank = (square_index / 8) as i8 + rank_delta;
+        // Edge squares are omitted because occupancy there cannot block a ray beyond the edge.
+        while on_board(file, rank) && on_board(file + file_delta, rank + rank_delta) {
+            mask |= 1u64 << (rank * 8 + file);
+            file += file_delta;
+            rank += rank_delta;
         }
-        d += 1;
+        direction_index += 1;
     }
-    out
+    mask
 }
 
-/// Hyperbola quintessence along one line (`((o - 2s) ^ rev(rev(o) - 2*rev(s))) & line`), used during compile-time table fill.
-const fn hyperbola(occ: u64, line_mask: u64, slider: u64) -> u64 {
-    let forward = occ & line_mask;
+// Wrapping subtraction exposes one ray; reversing the bits applies the same trick to the other.
+// XOR combines both attack masks, and `line_mask` discards bits outside this line.
+const fn hyperbola(occupancy: u64, line_mask: u64, slider_bit: u64) -> u64 {
+    let forward = occupancy & line_mask;
     let reverse = forward.reverse_bits();
-    let forward = forward.wrapping_sub(slider);
-    let reverse = reverse.wrapping_sub(slider.reverse_bits());
+    let forward = forward.wrapping_sub(slider_bit);
+    let reverse = reverse.wrapping_sub(slider_bit.reverse_bits());
     (forward ^ reverse.reverse_bits()) & line_mask
 }
 
-/// Pair of full empty-board lines through `sq` for a rook or bishop.
-const fn slider_lines(sq: usize, rook: bool) -> (u64, u64) {
-    if rook {
+const fn slider_lines(square_index: usize, is_rook: bool) -> (u64, u64) {
+    if is_rook {
         (
-            ray_attacks(sq, 0, &[(0, 1), (0, -1)]),
-            ray_attacks(sq, 0, &[(1, 0), (-1, 0)]),
+            ray_attacks(square_index, 0, &[(0, 1), (0, -1)]),
+            ray_attacks(square_index, 0, &[(1, 0), (-1, 0)]),
         )
     } else {
         (
-            ray_attacks(sq, 0, &[(1, 1), (-1, -1)]),
-            ray_attacks(sq, 0, &[(1, -1), (-1, 1)]),
+            ray_attacks(square_index, 0, &[(1, 1), (-1, -1)]),
+            ray_attacks(square_index, 0, &[(1, -1), (-1, 1)]),
         )
     }
 }
 
-/// Build a 64-square attack table for a leaper.
 const fn build_leaper_table(deltas: &[(i8, i8)]) -> [u64; 64] {
     let mut table = [0u64; 64];
-    let mut sq = 0;
-    while sq < 64 {
-        table[sq] = leaper_attacks(sq, deltas);
-        sq += 1;
+    let mut square_index = 0;
+    while square_index < 64 {
+        table[square_index] = leaper_attacks(square_index, deltas);
+        square_index += 1;
     }
     table
 }
@@ -184,7 +184,6 @@ static PAWN_TABLE: [[u64; 64]; 2] = [
     build_leaper_table(&BLACK_PAWN_DELTAS),
 ];
 
-/// Per-square lookup metadata for magic/PEXT slider tables.
 #[derive(Clone, Copy)]
 #[cfg_attr(all(target_arch = "x86_64", target_feature = "bmi2"), allow(dead_code))]
 struct MagicEntry {
@@ -194,14 +193,13 @@ struct MagicEntry {
     shift: u32,
 }
 
-/// Flat shared attack table plus 64 per-square [`MagicEntry`] headers.
 struct SliderTable<const N: usize> {
     entries: [MagicEntry; 64],
     attacks: [u64; N],
 }
 
 impl<const N: usize> SliderTable<N> {
-    const fn build(rook: bool, dirs: &[(i8, i8)], magics: &[u64; 64]) -> SliderTable<N> {
+    const fn build(is_rook: bool, directions: &[(i8, i8)], magic_numbers: &[u64; 64]) -> Self {
         let empty = MagicEntry {
             mask: 0,
             magic: 0,
@@ -210,112 +208,120 @@ impl<const N: usize> SliderTable<N> {
         };
         let mut entries = [empty; 64];
         let mut attacks = [0u64; N];
-        let mut offset = 0usize;
-        let mut sq = 0;
-        while sq < 64 {
-            let mask = slider_mask(sq, dirs);
-            let bits = mask.count_ones();
-            let size = 1usize << bits;
-            entries[sq] = MagicEntry {
+        let mut table_offset = 0usize;
+        let mut square_index = 0;
+        while square_index < 64 {
+            let mask = slider_mask(square_index, directions);
+            let blocker_bits = mask.count_ones();
+            let occupancy_count = 1usize << blocker_bits;
+            entries[square_index] = MagicEntry {
                 mask,
-                magic: magics[sq],
-                offset: offset as u32,
-                shift: 64 - bits,
+                magic: magic_numbers[square_index],
+                offset: table_offset as u32,
+                shift: 64 - blocker_bits,
             };
-            let (line_a, line_b) = slider_lines(sq, rook);
-            let slider = 1u64 << sq;
-            let magic = magics[sq];
-            let shift = 64 - bits;
-            let mut occ = 0u64;
-            let mut i = 0;
-            while i < size {
+            let (line_a, line_b) = slider_lines(square_index, is_rook);
+            let slider_bit = 1u64 << square_index;
+            let magic = magic_numbers[square_index];
+            let shift = 64 - blocker_bits;
+            let mut occupancy = 0u64;
+            let mut subset_index = 0;
+            while subset_index < occupancy_count {
                 let index = if USE_PEXT {
-                    i
+                    subset_index
                 } else {
-                    (occ.wrapping_mul(magic) >> shift) as usize
+                    (occupancy.wrapping_mul(magic) >> shift) as usize
                 };
-                let reference = hyperbola(occ, line_a, slider) | hyperbola(occ, line_b, slider);
-                let slot = attacks[offset + index];
-                assert!(slot == 0 || slot == reference, "magic number collision");
-                attacks[offset + index] = reference;
-                occ = occ.wrapping_sub(mask) & mask;
-                i += 1;
+                let reference_attacks = hyperbola(occupancy, line_a, slider_bit)
+                    | hyperbola(occupancy, line_b, slider_bit);
+                let slot = attacks[table_offset + index];
+                assert!(
+                    slot == 0 || slot == reference_attacks,
+                    "magic number collision"
+                );
+                attacks[table_offset + index] = reference_attacks;
+                // Carry-rippler update visits each subset of the blocker mask once.
+                occupancy = occupancy.wrapping_sub(mask) & mask;
+                subset_index += 1;
             }
-            offset += size;
-            sq += 1;
+            table_offset += occupancy_count;
+            square_index += 1;
         }
-        assert!(offset == N, "slider table size mismatch");
-        SliderTable { entries, attacks }
+        assert!(table_offset == N, "slider table size mismatch");
+        Self { entries, attacks }
     }
 
     #[inline(always)]
-    fn lookup(&self, sq: Square, occ: u64) -> u64 {
-        let entry = &self.entries[sq.idx()];
+    fn lookup(&self, square: Square, occupancy: u64) -> u64 {
+        let entry = &self.entries[square.idx()];
         #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-        let index = { unsafe { core::arch::x86_64::_pext_u64(occ, entry.mask) as usize } };
+        // The intrinsic is available because this branch is compiled with BMI2 enabled.
+        let index = unsafe { core::arch::x86_64::_pext_u64(occupancy, entry.mask) as usize };
         #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
-        let index = ((occ & entry.mask).wrapping_mul(entry.magic) >> entry.shift) as usize;
+        let index = ((occupancy & entry.mask).wrapping_mul(entry.magic) >> entry.shift) as usize;
         self.attacks[entry.offset as usize + index]
     }
 }
 
-/// Compile-time rook attack table.
 #[allow(long_running_const_eval)]
 static ROOK_SLIDERS: SliderTable<ROOK_TABLE_SIZE> =
     SliderTable::build(true, &ROOK_DIRS, &ROOK_MAGICS);
-/// Compile-time bishop attack table.
 #[allow(long_running_const_eval)]
 static BISHOP_SLIDERS: SliderTable<BISHOP_TABLE_SIZE> =
     SliderTable::build(false, &BISHOP_DIRS, &BISHOP_MAGICS);
 
-/// Precomputed 64x64 `between` and `line` tables.
 struct Geometry {
     between: [[u64; 64]; 64],
     line: [[u64; 64]; 64],
 }
 
 impl Geometry {
-    const fn build() -> Geometry {
-        let mut g = Geometry {
+    const fn build() -> Self {
+        let mut geometry = Self {
             between: [[0; 64]; 64],
             line: [[0; 64]; 64],
         };
-        let mut a = 0usize;
-        while a < 64 {
-            let mut d = 0;
-            while d < 8 {
-                let (dx, dy) = ALL_DIRS[d];
-                let both = [(dx, dy), (-dx, -dy)];
-                let full = ray_attacks(a, 0, &both) | (1u64 << a);
-                let mut f = (a % 8) as i8 + dx;
-                let mut r = (a / 8) as i8 + dy;
-                let mut between = 0u64;
-                while on_board(f, r) {
-                    let b = (r * 8 + f) as usize;
-                    g.between[a][b] = between;
-                    g.line[a][b] = full;
-                    between |= 1u64 << b;
-                    f += dx;
-                    r += dy;
+        let mut origin_index = 0usize;
+        while origin_index < 64 {
+            let mut direction_index = 0;
+            while direction_index < ALL_DIRS.len() {
+                let (file_delta, rank_delta) = ALL_DIRS[direction_index];
+                let directions = [(file_delta, rank_delta), (-file_delta, -rank_delta)];
+                let full_line = ray_attacks(origin_index, 0, &directions) | (1u64 << origin_index);
+                let mut file = (origin_index % 8) as i8 + file_delta;
+                let mut rank = (origin_index / 8) as i8 + rank_delta;
+                let mut between_mask = 0u64;
+                while on_board(file, rank) {
+                    let target_index = (rank * 8 + file) as usize;
+                    geometry.between[origin_index][target_index] = between_mask;
+                    geometry.line[origin_index][target_index] = full_line;
+                    between_mask |= 1u64 << target_index;
+                    file += file_delta;
+                    rank += rank_delta;
                 }
-                d += 1;
+                direction_index += 1;
             }
-            a += 1;
+            origin_index += 1;
         }
-        g
+        geometry
     }
 }
 
-/// Compile-time geometry tables.
 static GEOMETRY: Geometry = Geometry::build();
 
 /// Squares attacked by a knight on `sq`.
+///
+/// # Panics
+/// Panics if `sq` is not a valid board square.
 #[inline(always)]
 pub fn knight_attacks(sq: Square) -> Bitboard {
     Bitboard(KNIGHT_TABLE[sq.idx()])
 }
 
 /// Squares attacked by a king on `sq`.
+///
+/// # Panics
+/// Panics if `sq` is not a valid board square.
 #[inline(always)]
 pub fn king_attacks(sq: Square) -> Bitboard {
     Bitboard(KING_TABLE[sq.idx()])
@@ -325,6 +331,11 @@ pub fn king_attacks(sq: Square) -> Bitboard {
 ///
 /// Works in reverse too: enemy pawns that attack `sq` sit on
 /// `pawn_attacks(!color, sq)`.
+///
+/// # Panics
+/// Panics if `sq` is not a valid board square.
+///
+/// # Examples
 ///
 /// ```
 /// use wustite::attacks::pawn_attacks;
@@ -343,24 +354,36 @@ pub fn pawn_attacks(color: Color, sq: Square) -> Bitboard {
 ///
 /// Includes the first blocker in each direction (friendly or enemy), so callers
 /// mask out their own pieces. Whether `sq` itself is set in `occ` doesn't matter.
+///
+/// # Panics
+/// Panics if `sq` is not a valid board square.
 #[inline(always)]
 pub fn rook_attacks(sq: Square, occ: Bitboard) -> Bitboard {
     Bitboard(ROOK_SLIDERS.lookup(sq, occ.0))
 }
 
 /// Squares a bishop on `sq` attacks for occupancy `occ`. Same conventions as [`rook_attacks`].
+///
+/// # Panics
+/// Panics if `sq` is not a valid board square.
 #[inline(always)]
 pub fn bishop_attacks(sq: Square, occ: Bitboard) -> Bitboard {
     Bitboard(BISHOP_SLIDERS.lookup(sq, occ.0))
 }
 
 /// Squares a queen on `sq` attacks (`rook_attacks | bishop_attacks`).
+///
+/// # Panics
+/// Panics if `sq` is not a valid board square.
 #[inline(always)]
 pub fn queen_attacks(sq: Square, occ: Bitboard) -> Bitboard {
     rook_attacks(sq, occ) | bishop_attacks(sq, occ)
 }
 
 /// Dispatch attack lookup for any non-pawn piece type. Returns empty for pawns (use [`pawn_attacks`]).
+///
+/// # Panics
+/// Panics if `sq` is not a valid board square.
 #[inline(always)]
 pub fn attacks_bb(piece_type: PieceType, sq: Square, occ: Bitboard) -> Bitboard {
     match piece_type {
@@ -374,12 +397,18 @@ pub fn attacks_bb(piece_type: PieceType, sq: Square, occ: Bitboard) -> Bitboard 
 }
 
 /// Squares strictly between `a` and `b` if they share a rank, file, or diagonal; otherwise empty.
+///
+/// # Panics
+/// Panics if either square is invalid.
 #[inline(always)]
 pub fn between(a: Square, b: Square) -> Bitboard {
     Bitboard(GEOMETRY.between[a.idx()][b.idx()])
 }
 
 /// Full rank, file, or diagonal passing through `a` and `b` (inclusive), or empty if unaligned.
+///
+/// # Panics
+/// Panics if either square is invalid.
 #[inline(always)]
 pub fn line(a: Square, b: Square) -> Bitboard {
     Bitboard(GEOMETRY.line[a.idx()][b.idx()])
@@ -404,20 +433,20 @@ mod tests {
     fn sliders_match_reference_rays() {
         let mut rng = XorShift(0x1234_5678_9ABC_DEF1);
         for _ in 0..20_000 {
-            let occ = match rng.next() % 3 {
+            let occupancy = match rng.next() % 3 {
                 0 => rng.next(),
                 1 => rng.next() & rng.next(),
                 _ => rng.next() & rng.next() & rng.next(),
             };
-            for i in 0..64 {
-                let sq = Square::from_idx(i);
+            for square_index in 0..64 {
+                let square = Square::from_idx(square_index);
                 assert_eq!(
-                    rook_attacks(sq, Bitboard(occ)).0,
-                    ray_attacks(i, occ, &ROOK_DIRS)
+                    rook_attacks(square, Bitboard(occupancy)).0,
+                    ray_attacks(square_index, occupancy, &ROOK_DIRS)
                 );
                 assert_eq!(
-                    bishop_attacks(sq, Bitboard(occ)).0,
-                    ray_attacks(i, occ, &BISHOP_DIRS)
+                    bishop_attacks(square, Bitboard(occupancy)).0,
+                    ray_attacks(square_index, occupancy, &BISHOP_DIRS)
                 );
             }
         }

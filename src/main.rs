@@ -2,6 +2,13 @@
 //!
 //! Starts the UCI loop when launched with no arguments, or dispatches to one of
 //! the CLI subcommands (`bench`, `perft`, `divide`, `suite`).
+//!
+//! # Examples
+//!
+//! ```text
+//! cargo run --release -- perft 5
+//! cargo run --release -- suite 3
+//! ```
 
 use std::env;
 use std::process::ExitCode;
@@ -13,7 +20,6 @@ use wustite::perft::{SUITE, divide, perft};
 use wustite::search::Params;
 use wustite::uci;
 
-/// Print CLI usage to stderr and exit with status 2.
 fn usage() -> ExitCode {
     eprintln!("usage:");
     eprintln!("  wustite                       start the UCI engine");
@@ -24,18 +30,22 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Run the fixed-depth benchmark (defaults to depth 12).
 fn run_bench(args: &[String]) -> ExitCode {
-    let depth = args.first().and_then(|d| d.parse().ok()).unwrap_or(12);
-    let report = bench::run(depth, Params::default(), true);
+    let requested_depth = args
+        .first()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(12);
+    let benchmark = bench::run(requested_depth, Params::default(), true);
     println!();
-    println!("nodes {}", report.nodes);
-    println!("time {:.3}s", report.seconds);
-    println!("nps {}", nodes_per_second(report.nodes, report.seconds));
+    println!("nodes {}", benchmark.nodes);
+    println!("time {:.3}s", benchmark.seconds);
+    println!(
+        "nps {}",
+        nodes_per_second(benchmark.nodes, benchmark.seconds)
+    );
     ExitCode::SUCCESS
 }
 
-/// Parse trailing CLI arguments as a FEN, or default to the starting position.
 fn position_from_args(args: &[String]) -> Result<Position, String> {
     if args.is_empty() {
         Ok(Position::startpos())
@@ -44,94 +54,95 @@ fn position_from_args(args: &[String]) -> Result<Position, String> {
     }
 }
 
-/// Compute nodes per second, returning 0 if elapsed time is zero.
-fn nodes_per_second(nodes: u64, seconds: f64) -> u64 {
-    if seconds > 0.0 {
-        (nodes as f64 / seconds) as u64
+fn nodes_per_second(node_count: u64, elapsed_seconds: f64) -> u64 {
+    if elapsed_seconds > 0.0 {
+        (node_count as f64 / elapsed_seconds) as u64
     } else {
         0
     }
 }
 
-/// Run `perft` or `divide` from the command line and print totals and speed.
-fn run_perft(args: &[String], show_divide: bool) -> ExitCode {
-    let Some(depth) = args.first().and_then(|d| d.parse::<u32>().ok()) else {
+fn run_perft(args: &[String], show_move_counts: bool) -> ExitCode {
+    let Some(perft_depth) = args.first().and_then(|value| value.parse::<u32>().ok()) else {
         return usage();
     };
-    let pos = match position_from_args(&args[1..]) {
-        Ok(pos) => pos,
+    let position = match position_from_args(&args[1..]) {
+        Ok(position) => position,
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::from(2);
         }
     };
 
-    let start = Instant::now();
-    let total = if show_divide {
-        let rows = divide(&pos, depth);
-        for (mv, nodes) in &rows {
-            println!("{mv}: {nodes}");
+    let started_at = Instant::now();
+    let total_nodes = if show_move_counts {
+        let rows = divide(&position, perft_depth);
+        for (chess_move, node_count) in &rows {
+            println!("{chess_move}: {node_count}");
         }
-        rows.iter().map(|(_, n)| n).sum()
+        rows.iter().map(|(_, node_count)| node_count).sum()
     } else {
-        perft(&pos, depth)
+        perft(&position, perft_depth)
     };
-    let seconds = start.elapsed().as_secs_f64();
+    let elapsed_seconds = started_at.elapsed().as_secs_f64();
 
     println!();
-    println!("nodes {total}");
-    println!("time {:.3}s", seconds);
-    println!("nps {}", nodes_per_second(total, seconds));
+    println!("nodes {total_nodes}");
+    println!("time {:.3}s", elapsed_seconds);
+    println!("nps {}", nodes_per_second(total_nodes, elapsed_seconds));
     ExitCode::SUCCESS
 }
 
-/// Check every built-in position in [`SUITE`] up to `max-depth` (default 5).
 fn run_suite(args: &[String]) -> ExitCode {
-    let max_depth = args
+    let maximum_depth = args
         .first()
-        .and_then(|d| d.parse::<u32>().ok())
+        .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(5);
-    let mut failures = 0;
+    let mut failure_count = 0;
     let mut total_nodes = 0u64;
-    let start = Instant::now();
+    let started_at = Instant::now();
 
     for case in SUITE {
-        let pos = match Position::from_fen(case.fen) {
-            Ok(pos) => pos,
-            Err(e) => {
-                eprintln!("{}: {e}", case.name);
-                failures += 1;
+        let position = match Position::from_fen(case.fen) {
+            Ok(position) => position,
+            Err(error) => {
+                eprintln!("{}: {error}", case.name);
+                failure_count += 1;
                 continue;
             }
         };
-        for &(depth, expected) in case.results {
-            if depth > max_depth {
+        for &(depth_in_plies, expected_nodes) in case.results {
+            if depth_in_plies > maximum_depth {
                 continue;
             }
-            let found = perft(&pos, depth);
-            total_nodes += found;
-            let verdict = if found == expected { "ok" } else { "FAIL" };
-            if found != expected {
-                failures += 1;
+            let actual_nodes = perft(&position, depth_in_plies);
+            total_nodes += actual_nodes;
+            let verdict = if actual_nodes == expected_nodes {
+                "ok"
+            } else {
+                "FAIL"
+            };
+            if actual_nodes != expected_nodes {
+                failure_count += 1;
             }
             println!(
-                "{:<22} depth {depth} {found:>12} (expected {expected:>12}) {verdict}",
-                case.name
+                "{:<22} depth {} {:>12} (expected {:>12}) {}",
+                case.name, depth_in_plies, actual_nodes, expected_nodes, verdict
             );
         }
     }
 
-    let seconds = start.elapsed().as_secs_f64();
+    let elapsed_seconds = started_at.elapsed().as_secs_f64();
     println!();
     println!(
-        "{total_nodes} nodes in {seconds:.2}s, {} nps",
-        nodes_per_second(total_nodes, seconds)
+        "{total_nodes} nodes in {elapsed_seconds:.2}s, {} nps",
+        nodes_per_second(total_nodes, elapsed_seconds)
     );
-    if failures == 0 {
+    if failure_count == 0 {
         println!("all perft checks passed");
         ExitCode::SUCCESS
     } else {
-        println!("{failures} perft checks failed");
+        println!("{failure_count} perft checks failed");
         ExitCode::FAILURE
     }
 }

@@ -28,15 +28,17 @@
 //! Castling, en passant, and promotions aren't simulated here and just return
 //! `0 >= threshold`.
 //!
+//! # Examples
+//!
 //! ```
 //! use wustite::Position;
 //! use wustite::movegen::parse_move;
 //! use wustite::see::see_ge;
 //!
-//! let pos: Position = "1k1r4/1pp4p/p7/4p3/8/P5P1/1PP4P/2K1R3 w - - 0 1".parse().unwrap();
-//! let rook_takes_pawn = parse_move(&pos, "e1e5").unwrap();
-//! assert!(see_ge(&pos, rook_takes_pawn, 0));
-//! assert!(!see_ge(&pos, rook_takes_pawn, 200));
+//! let position: Position = "1k1r4/1pp4p/p7/4p3/8/P5P1/1PP4P/2K1R3 w - - 0 1".parse().unwrap();
+//! let rook_takes_pawn = parse_move(&position, "e1e5").unwrap();
+//! assert!(see_ge(&position, rook_takes_pawn, 0));
+//! assert!(!see_ge(&position, rook_takes_pawn, 200));
 //!
 //! let pawn_defended: Position = "4k3/8/3p4/4p3/8/8/4R3/4K3 w - - 0 1".parse().unwrap();
 //! let rook_takes = parse_move(&pawn_defended, "e2e5").unwrap();
@@ -54,125 +56,145 @@ use crate::types::{Color, Move, PieceType};
 /// is left on the square.
 pub const SEE_VALUE: [i32; 6] = [100, 320, 330, 500, 900, 20_000];
 
-/// Find `(pinned, pinners)` for `color`: friendly single blockers and the enemy sliders pinning them.
-fn pin_info(pos: &Position, color: Color) -> (Bitboard, Bitboard) {
-    let king = pos.king_square(color);
-    let them = !color;
-    let occ = pos.occupied();
-    let snipers = ((pos.pieces(them, PieceType::Bishop) | pos.pieces(them, PieceType::Queen))
-        & bishop_attacks(king, Bitboard::EMPTY))
-        | ((pos.pieces(them, PieceType::Rook) | pos.pieces(them, PieceType::Queen))
-            & rook_attacks(king, Bitboard::EMPTY));
-    let mut pinned = Bitboard::EMPTY;
-    let mut pinners = Bitboard::EMPTY;
-    for sniper in snipers {
-        let blockers = between(king, sniper) & occ;
-        if blockers.any() && !blockers.more_than_one() && (blockers & pos.color_bb(color)).any() {
-            pinned |= blockers;
-            pinners |= sniper.bb();
+fn find_pins(position: &Position, side_to_move: Color) -> (Bitboard, Bitboard) {
+    let king_square = position.king_square(side_to_move);
+    let opponent = !side_to_move;
+    let occupancy = position.occupied();
+    let diagonal_pinners = (position.pieces(opponent, PieceType::Bishop)
+        | position.pieces(opponent, PieceType::Queen))
+        & bishop_attacks(king_square, Bitboard::EMPTY);
+    let straight_pinners = (position.pieces(opponent, PieceType::Rook)
+        | position.pieces(opponent, PieceType::Queen))
+        & rook_attacks(king_square, Bitboard::EMPTY);
+    let potential_pinners = diagonal_pinners | straight_pinners;
+    let mut pinned_pieces = Bitboard::EMPTY;
+    let mut pinner_squares = Bitboard::EMPTY;
+    for potential_pinner in potential_pinners {
+        let blockers = between(king_square, potential_pinner) & occupancy;
+        if blockers.any()
+            && !blockers.more_than_one()
+            && (blockers & position.color_bb(side_to_move)).any()
+        {
+            pinned_pieces |= blockers;
+            pinner_squares |= potential_pinner.bb();
         }
     }
-    (pinned, pinners)
+    (pinned_pieces, pinner_squares)
 }
 
-/// Return `true` if the exchange triggered by `mv` scores at least `threshold` centipawns.
+/// Return whether the exchange after `chess_move` reaches `threshold` centipawns.
 ///
-/// Works on quiet moves too (captured value is 0), which search uses to spot
-/// pieces stepping onto undefended squares. Castling, en passant, and
-/// promotions skip simulation and return `0 >= threshold`.
-pub fn see_ge(pos: &Position, mv: Move, threshold: i32) -> bool {
-    if mv.is_castle() || mv.is_en_passant() || mv.is_promotion() {
+/// Quiet moves are supported with a captured value of zero. Castling, en
+/// passant, and promotions skip simulation and return `0 >= threshold`.
+/// `chess_move` must be legal in `position`.
+///
+/// # Panics
+///
+/// May panic in debug builds if an extreme threshold overflows the internal
+/// centipawn arithmetic.
+pub fn see_ge(position: &Position, chess_move: Move, threshold: i32) -> bool {
+    if chess_move.is_castle() || chess_move.is_en_passant() || chess_move.is_promotion() {
         return 0 >= threshold;
     }
 
-    let from = mv.from_sq();
-    let to = mv.to_sq();
-    let Some(attacker) = pos.piece_on(from) else {
+    let from_square = chess_move.from_sq();
+    let target_square = chess_move.to_sq();
+    let Some(moving_piece) = position.piece_on(from_square) else {
         return true;
     };
 
-    let captured = pos
-        .piece_on(to)
+    let captured_piece_value = position
+        .piece_on(target_square)
         .map_or(0, |p| SEE_VALUE[p.piece_type().idx()]);
-    let mut swap = captured - threshold;
-    if swap < 0 {
+    let mut swap_score = captured_piece_value - threshold;
+    if swap_score < 0 {
         return false;
     }
-    swap = SEE_VALUE[attacker.piece_type().idx()] - swap;
-    if swap <= 0 {
+    swap_score = SEE_VALUE[moving_piece.piece_type().idx()] - swap_score;
+    if swap_score <= 0 {
         return true;
     }
 
-    let mut occ = pos.occupied() ^ from.bb() ^ to.bb();
-    let mut side = pos.side_to_move();
-    let mut attackers = pos.attackers_to(to, occ);
-    let diagonal = pos.piece_bb(PieceType::Bishop) | pos.piece_bb(PieceType::Queen);
-    let straight = pos.piece_bb(PieceType::Rook) | pos.piece_bb(PieceType::Queen);
-    let mut result = 1i32;
-    let pins = [pin_info(pos, Color::White), pin_info(pos, Color::Black)];
+    let mut exchange_occupancy = position.occupied() ^ from_square.bb() ^ target_square.bb();
+    let mut side_to_move = position.side_to_move();
+    let mut target_attackers = position.attackers_to(target_square, exchange_occupancy);
+    let diagonal_sliders =
+        position.piece_bb(PieceType::Bishop) | position.piece_bb(PieceType::Queen);
+    let straight_sliders = position.piece_bb(PieceType::Rook) | position.piece_bb(PieceType::Queen);
+    let mut exchange_parity = 1i32;
+    let pins_by_color = [
+        find_pins(position, Color::White),
+        find_pins(position, Color::Black),
+    ];
 
     loop {
-        side = !side;
-        attackers &= occ;
-        let mut mine = attackers & pos.color_bb(side);
-        let (pinned, pinners) = pins[side.idx()];
-        if (pinners & occ).any() {
-            mine &= !pinned;
+        side_to_move = !side_to_move;
+        target_attackers &= exchange_occupancy;
+        let mut side_attackers = target_attackers & position.color_bb(side_to_move);
+        let (pinned_pieces, pinner_squares) = pins_by_color[side_to_move.idx()];
+        if (pinner_squares & exchange_occupancy).any() {
+            side_attackers &= !pinned_pieces;
         }
-        if mine.is_empty() {
+        if side_attackers.is_empty() {
             break;
         }
-        result ^= 1;
+        // Each recapture flips which side benefits from the final exchange.
+        exchange_parity ^= 1;
 
-        let pawns = mine & pos.piece_bb(PieceType::Pawn);
-        let knights = mine & pos.piece_bb(PieceType::Knight);
-        let bishops = mine & pos.piece_bb(PieceType::Bishop);
-        let rooks = mine & pos.piece_bb(PieceType::Rook);
-        let queens = mine & pos.piece_bb(PieceType::Queen);
+        let pawn_attackers = side_attackers & position.piece_bb(PieceType::Pawn);
+        let knight_attackers = side_attackers & position.piece_bb(PieceType::Knight);
+        let bishop_attackers = side_attackers & position.piece_bb(PieceType::Bishop);
+        let rook_attackers = side_attackers & position.piece_bb(PieceType::Rook);
+        let queen_attackers = side_attackers & position.piece_bb(PieceType::Queen);
 
-        if pawns.any() {
-            swap = SEE_VALUE[PieceType::Pawn.idx()] - swap;
-            if swap < result {
+        if pawn_attackers.any() {
+            swap_score = SEE_VALUE[PieceType::Pawn.idx()] - swap_score;
+            if swap_score < exchange_parity {
                 break;
             }
-            occ ^= pawns.lsb().bb();
-            attackers |= bishop_attacks(to, occ) & diagonal;
-        } else if knights.any() {
-            swap = SEE_VALUE[PieceType::Knight.idx()] - swap;
-            if swap < result {
+            exchange_occupancy ^= pawn_attackers.lsb().bb();
+            target_attackers |=
+                bishop_attacks(target_square, exchange_occupancy) & diagonal_sliders;
+        } else if knight_attackers.any() {
+            swap_score = SEE_VALUE[PieceType::Knight.idx()] - swap_score;
+            if swap_score < exchange_parity {
                 break;
             }
-            occ ^= knights.lsb().bb();
-        } else if bishops.any() {
-            swap = SEE_VALUE[PieceType::Bishop.idx()] - swap;
-            if swap < result {
+            exchange_occupancy ^= knight_attackers.lsb().bb();
+        } else if bishop_attackers.any() {
+            swap_score = SEE_VALUE[PieceType::Bishop.idx()] - swap_score;
+            if swap_score < exchange_parity {
                 break;
             }
-            occ ^= bishops.lsb().bb();
-            attackers |= bishop_attacks(to, occ) & diagonal;
-        } else if rooks.any() {
-            swap = SEE_VALUE[PieceType::Rook.idx()] - swap;
-            if swap < result {
+            exchange_occupancy ^= bishop_attackers.lsb().bb();
+            target_attackers |=
+                bishop_attacks(target_square, exchange_occupancy) & diagonal_sliders;
+        } else if rook_attackers.any() {
+            swap_score = SEE_VALUE[PieceType::Rook.idx()] - swap_score;
+            if swap_score < exchange_parity {
                 break;
             }
-            occ ^= rooks.lsb().bb();
-            attackers |= rook_attacks(to, occ) & straight;
-        } else if queens.any() {
-            swap = SEE_VALUE[PieceType::Queen.idx()] - swap;
-            if swap < result {
+            exchange_occupancy ^= rook_attackers.lsb().bb();
+            target_attackers |= rook_attacks(target_square, exchange_occupancy) & straight_sliders;
+        } else if queen_attackers.any() {
+            swap_score = SEE_VALUE[PieceType::Queen.idx()] - swap_score;
+            if swap_score < exchange_parity {
                 break;
             }
-            occ ^= queens.lsb().bb();
-            attackers |= (bishop_attacks(to, occ) & diagonal) | (rook_attacks(to, occ) & straight);
+            exchange_occupancy ^= queen_attackers.lsb().bb();
+            target_attackers |= (bishop_attacks(target_square, exchange_occupancy)
+                & diagonal_sliders)
+                | (rook_attacks(target_square, exchange_occupancy) & straight_sliders);
         } else {
-            let opponent_left = (attackers & !pos.color_bb(side)).any();
-            return if opponent_left {
-                (result ^ 1) != 0
+            let opponent_attackers_remain =
+                (target_attackers & !position.color_bb(side_to_move)).any();
+            return if opponent_attackers_remain {
+                (exchange_parity ^ 1) != 0
             } else {
-                result != 0
+                exchange_parity != 0
             };
         }
     }
 
-    result != 0
+    exchange_parity != 0
 }

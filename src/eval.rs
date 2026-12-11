@@ -20,6 +20,8 @@
 //!   bishop's corner) and bringing our king closer lets the search find mate
 //!   cleanly.
 //!
+//! # Examples
+//!
 //! ```
 //! use wustite::Position;
 //! use wustite::eval::{bare_king_eval, evaluate};
@@ -36,19 +38,19 @@
 use crate::board::Position;
 use crate::types::{Color, Piece, PieceType};
 
-/// Game-phase weight per piece type (P, N, B, R, Q, K).
+// Game-phase weight per piece type (P, N, B, R, Q, K).
 const PHASE_WEIGHT: [i32; 6] = [0, 1, 1, 2, 4, 0];
-/// Maximum game phase (starting position total = 24).
+// Clamp promotions to the starting position's phase so promoted material cannot over-weight MG.
 const TOTAL_PHASE: i32 = 24;
-/// Side-to-move tempo bonus in centipawns.
+// A small side-to-move bonus helps the search prefer otherwise equal active positions.
 const TEMPO: i32 = 10;
 
-/// PeSTO middlegame material values (cp).
+// PeSTO material values in centipawns.
 const MG_VALUE: [i32; 6] = [82, 337, 365, 477, 1025, 0];
-/// PeSTO endgame material values (cp), also reused by [`bare_king_eval`].
+// Shared with the bare-king evaluator so both fallback scores use the same material scale.
 pub(crate) const EG_VALUE: [i32; 6] = [94, 281, 297, 512, 936, 0];
 
-/// PeSTO middlegame piece-square tables from white's view (rank 8 first).
+// PeSTO tables are laid out from White's view, with rank 8 first.
 #[rustfmt::skip]
 const MG_PST: [[i32; 64]; 6] = [
     [
@@ -113,7 +115,7 @@ const MG_PST: [[i32; 64]; 6] = [
     ],
 ];
 
-/// PeSTO endgame piece-square tables from white's view (rank 8 first).
+// PeSTO tables are laid out from White's view, with rank 8 first.
 #[rustfmt::skip]
 const EG_PST: [[i32; 64]; 6] = [
     [
@@ -178,7 +180,7 @@ const EG_PST: [[i32; 64]; 6] = [
     ],
 ];
 
-/// Fold material + PST into a `[piece][square]` lookup table for both colors (flips white vertically since tables start at rank 8).
+// White's tables are rank-8-first; XOR 56 mirrors ranks into the engine's a1-first square indexing.
 const fn build_table(value: &[i32; 6], pst: &[[i32; 64]; 6]) -> [[i32; 64]; 12] {
     let mut table = [[0i32; 64]; 12];
     let mut piece = 0;
@@ -194,12 +196,15 @@ const fn build_table(value: &[i32; 6], pst: &[[i32; 64]; 6]) -> [[i32; 64]; 12] 
     table
 }
 
-/// Combined middlegame material + PST table.
+// Precompute material plus positional value so evaluation only sums table lookups.
 static MG_TABLE: [[i32; 64]; 12] = build_table(&MG_VALUE, &MG_PST);
-/// Combined endgame material + PST table.
+// Endgame counterpart, blended with MG_TABLE according to remaining material.
 static EG_TABLE: [[i32; 64]; 12] = build_table(&EG_VALUE, &EG_PST);
 
-/// Tapered PeSTO static evaluation in centipawns from the side to move's perspective.
+/// Returns the PeSTO score in centipawns from the side to move's perspective.
+///
+/// The middlegame and endgame tables are blended by remaining non-pawn material;
+/// the result includes the tempo bonus used by the search.
 pub fn evaluate(pos: &Position) -> i32 {
     let mut mg = 0i32;
     let mut eg = 0i32;
@@ -227,16 +232,15 @@ pub fn evaluate(pos: &Position) -> i32 {
     score + TEMPO
 }
 
-/// File/rank distance from the center squares (`0` in the middle, `3` on the edge).
+// Distance from the central files/ranks, used to drive a lone king toward the edge.
 const CENTER_DISTANCE: [i32; 8] = [3, 2, 1, 0, 0, 1, 2, 3];
-/// Centipawns per step the bare king is pushed toward the edge.
+// Mop-up terms are deliberately smaller than material so they guide, rather than replace,
+// the material evaluation.
 const MOP_UP_EDGE: i32 = 40;
-/// Centipawns per Manhattan step our king closes in on the bare king.
 const MOP_UP_CLOSE: i32 = 14;
-/// Bitboard of the dark squares (a1 is dark), used to find a bishop's colour.
+// a1 is dark in this engine's a1-first square indexing.
 const DARK_SQUARES: u64 = 0xAA55_AA55_AA55_AA55;
 
-/// Sum of the non-king material for `side`, using the endgame piece values.
 fn piece_material(pos: &Position, side: Color) -> i32 {
     let mut material = 0i32;
     for piece_type in [
@@ -251,14 +255,12 @@ fn piece_material(pos: &Position, side: Color) -> i32 {
     material
 }
 
-/// Edge score for the weak king: `0` in the centre, up to `6` in a corner.
 fn center_edge(pos: &Position, weak: Color) -> i32 {
     let weak_king = pos.king_square(weak);
     CENTER_DISTANCE[weak_king.file() as usize] + CENTER_DISTANCE[weak_king.rank() as usize]
 }
 
-/// Edge score for the weak king measured to the nearest corner of the bishop's colour,
-/// scaled to `28..=56`. `dark` selects the dark corners (a1 and h8) over the light ones (h1 and a8).
+// Bishop-and-knight mates require the defending king to reach a corner matching the bishop.
 fn corner_edge(pos: &Position, weak: Color, dark: bool) -> i32 {
     let corners: [usize; 2] = if dark { [0, 63] } else { [7, 56] };
     let weak_king = pos.king_square(weak);
@@ -273,7 +275,6 @@ fn corner_edge(pos: &Position, weak: Color, dark: bool) -> i32 {
     (14 - to_corner) * 4
 }
 
-/// Combine material and edge terms with the king-proximity term, from the side to move's perspective.
 fn mop_up_score(pos: &Position, strong: Color, weak: Color, material: i32, edge: i32) -> i32 {
     let weak_king = pos.king_square(weak);
     let strong_king = pos.king_square(strong);
@@ -292,7 +293,10 @@ fn mop_up_score(pos: &Position, strong: Color, weak: Color, material: i32, edge:
 /// remaining material: a rook or queen (with any pawns), two bishops on opposite
 /// colours, or a bishop and a knight without pawns.
 ///
-/// Returns `None` for all other positions, which are left to the network.
+/// This overrides a noisy network score in endings self-play rarely reaches. The
+/// result is from the side to move's perspective and includes the same tempo bonus
+/// as [`evaluate`]. Returns `None` when the material does not match one of these
+/// mating combinations, leaving the position to the normal evaluator.
 pub fn bare_king_eval(pos: &Position) -> Option<i32> {
     for strong in Color::ALL {
         let weak = strong.flip();

@@ -2,12 +2,14 @@
 //!
 //! Bit `n` is set whenever `Square(n)` is in the set (`a1` = bit 0, `h8` = bit
 //! 63). Bitwise `&`, `|`, `^`, and `!` handle set intersection, union,
-//! symmetric difference, and complement in single instructions.
+//! symmetric difference, and complement.
 //!
 //! Iterating over a bitboard pulls the lowest set bit with `trailing_zeros` and
 //! clears it (`x &= x - 1`), so a loop only pays for the bits that are actually
 //! set. Directional shifts (`east`, `west`, diagonals) mask off wraparound
 //! files so bulk pawn moves take a single shift and mask.
+//!
+//! # Examples
 //!
 //! ```
 //! use wustite::{Bitboard, Square};
@@ -27,6 +29,8 @@ use crate::types::Square;
 ///
 /// `Debug` prints an 8x8 board (rank 8 at the top), which makes debugging move
 /// generation and pin masks much easier.
+///
+/// # Examples
 ///
 /// ```
 /// use wustite::{Bitboard, Square};
@@ -83,30 +87,37 @@ impl Bitboard {
         self.0.count_ones()
     }
 
-    /// `true` if two or more bits are set, using `x & (x - 1) != 0` instead of a full popcount.
+    /// `true` if two or more bits are set, using the low-bit clear identity instead of a popcount.
     #[inline(always)]
     pub const fn more_than_one(self) -> bool {
         self.0 & self.0.wrapping_sub(1) != 0
     }
 
-    /// `true` if `sq` is set.
+    /// `true` if `square` is set.
+    ///
+    /// # Panics
+    /// May panic in checked builds if `square` has an index of 64 or greater.
     #[inline(always)]
-    pub const fn contains(self, sq: Square) -> bool {
-        (self.0 >> sq.0) & 1 != 0
+    pub const fn contains(self, square: Square) -> bool {
+        (self.0 >> square.0) & 1 != 0
     }
 
-    /// Lowest set square. Only meaningful on non-empty bitboards (empty returns index 64).
+    /// Return the lowest set square, or `Square(64)` when the bitboard is empty.
     #[inline(always)]
     pub const fn lsb(self) -> Square {
         Square(self.0.trailing_zeros() as u8)
     }
 
-    /// Clear and return the lowest set square. Caller guarantees the bitboard isn't empty.
+    /// Clear and return the lowest set square. The caller must ensure the bitboard
+    /// is non-empty.
+    ///
+    /// On an empty bitboard, returns the invalid sentinel `Square(64)` and leaves
+    /// it empty.
     #[inline(always)]
     pub fn pop_lsb(&mut self) -> Square {
-        let sq = self.lsb();
+        let square = self.lsb();
         self.0 &= self.0.wrapping_sub(1);
-        sq
+        square
     }
 
     /// Shift every square one rank toward rank 8.
@@ -159,25 +170,27 @@ impl Bitboard {
 }
 
 /// Iterator yielding set squares from lowest bit to highest, with an exact `size_hint`.
-pub struct BitIter(u64);
+pub struct BitIter {
+    remaining: u64,
+}
 
 impl Iterator for BitIter {
     type Item = Square;
 
     #[inline(always)]
     fn next(&mut self) -> Option<Square> {
-        if self.0 == 0 {
+        if self.remaining == 0 {
             None
         } else {
-            let sq = Square(self.0.trailing_zeros() as u8);
-            self.0 &= self.0 - 1;
-            Some(sq)
+            let square = Square(self.remaining.trailing_zeros() as u8);
+            self.remaining &= self.remaining - 1;
+            Some(square)
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.0.count_ones() as usize;
-        (n, Some(n))
+        let remaining_count = self.remaining.count_ones() as usize;
+        (remaining_count, Some(remaining_count))
     }
 }
 
@@ -187,7 +200,7 @@ impl IntoIterator for Bitboard {
 
     #[inline(always)]
     fn into_iter(self) -> BitIter {
-        BitIter(self.0)
+        BitIter { remaining: self.0 }
     }
 }
 
@@ -229,8 +242,8 @@ impl fmt::Debug for Bitboard {
         writeln!(f)?;
         for rank in (0..8).rev() {
             for file in 0..8 {
-                let sq = Square::new(file, rank);
-                write!(f, "{} ", if self.contains(sq) { 'X' } else { '.' })?;
+                let square = Square::new(file, rank);
+                write!(f, "{} ", if self.contains(square) { 'X' } else { '.' })?;
             }
             writeln!(f)?;
         }

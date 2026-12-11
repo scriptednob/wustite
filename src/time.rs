@@ -25,7 +25,9 @@
 //!
 //! Letting `hard` reach up to 4x the optimum gives an unfinished iteration room
 //! to recover from a fail-low while capping any single move at 70% of the clock.
-//! `movetime` sets both limits to `movetime - overhead`.
+//! `movetime` sets both limits to the budget after overhead, with a 1 ms floor.
+//!
+//! # Examples
 //!
 //! ```
 //! use wustite::time::GoParams;
@@ -74,36 +76,41 @@ impl GoParams {
     /// Parse the tokens after `go`.
     ///
     /// Skips unknown keywords and unparseable numbers so non-standard GUI extensions
-    /// don't break anything. Negative clock values are clamped to 0.
+    /// don't break anything. Negative clock and increment values are clamped to 0;
+    /// movestogo, depth, node, perft, and movetime values are clamped to at least 1.
     pub fn parse(tokens: &[&str]) -> GoParams {
-        let mut go = GoParams::default();
-        let mut i = 0;
-        while i < tokens.len() {
-            let value = tokens.get(i + 1).and_then(|t| t.parse::<i64>().ok());
+        let mut params = GoParams::default();
+        let mut token_index = 0;
+        while token_index < tokens.len() {
+            let numeric_value = tokens
+                .get(token_index + 1)
+                .and_then(|token| token.parse::<i64>().ok());
             let mut consumed = 2;
-            match (tokens[i], value) {
-                ("wtime", Some(v)) => go.wtime = Some(v.max(0) as u64),
-                ("btime", Some(v)) => go.btime = Some(v.max(0) as u64),
-                ("winc", Some(v)) => go.winc = Some(v.max(0) as u64),
-                ("binc", Some(v)) => go.binc = Some(v.max(0) as u64),
-                ("movestogo", Some(v)) => go.movestogo = Some(v.max(1) as u64),
-                ("movetime", Some(v)) => go.movetime = Some(v.max(1) as u64),
-                ("depth", Some(v)) => go.depth = Some(v.clamp(1, MAX_PLY as i64 - 1) as i32),
-                ("nodes", Some(v)) => go.nodes = Some(v.max(1) as u64),
-                ("perft", Some(v)) => go.perft = Some(v.max(1) as u32),
+            match (tokens[token_index], numeric_value) {
+                ("wtime", Some(value)) => params.wtime = Some(value.max(0) as u64),
+                ("btime", Some(value)) => params.btime = Some(value.max(0) as u64),
+                ("winc", Some(value)) => params.winc = Some(value.max(0) as u64),
+                ("binc", Some(value)) => params.binc = Some(value.max(0) as u64),
+                ("movestogo", Some(value)) => params.movestogo = Some(value.max(1) as u64),
+                ("movetime", Some(value)) => params.movetime = Some(value.max(1) as u64),
+                ("depth", Some(value)) => {
+                    params.depth = Some(value.clamp(1, MAX_PLY as i64 - 1) as i32)
+                }
+                ("nodes", Some(value)) => params.nodes = Some(value.max(1) as u64),
+                ("perft", Some(value)) => params.perft = Some(value.max(1) as u32),
                 ("infinite", _) => {
-                    go.infinite = true;
+                    params.infinite = true;
                     consumed = 1;
                 }
                 ("ponder", _) => {
-                    go.ponder = true;
+                    params.ponder = true;
                     consumed = 1;
                 }
                 _ => consumed = 1,
             }
-            i += consumed;
+            token_index += consumed;
         }
-        go
+        params
     }
 }
 
@@ -126,39 +133,44 @@ impl GoParams {
 /// let limits = build_limits(&go, Color::White, 30, Instant::now());
 /// assert!(limits.infinite && limits.soft.is_none());
 /// ```
-pub fn build_limits(go: &GoParams, side: Color, overhead_ms: u64, start: Instant) -> SearchLimits {
+pub fn build_limits(
+    params: &GoParams,
+    side_to_move: Color,
+    overhead_ms: u64,
+    start: Instant,
+) -> SearchLimits {
     let mut limits = SearchLimits {
-        depth: go.depth.unwrap_or(MAX_PLY as i32 - 1),
-        nodes: go.nodes.unwrap_or(0),
+        depth: params.depth.unwrap_or(MAX_PLY as i32 - 1),
+        nodes: params.nodes.unwrap_or(0),
         soft: None,
         hard: None,
-        infinite: go.infinite,
+        infinite: params.infinite,
         start,
     };
-    if go.infinite {
+    if params.infinite {
         return limits;
     }
 
-    let (time, increment) = if side == Color::White {
-        (go.wtime, go.winc.unwrap_or(0))
+    let (clock_time_ms, increment_ms) = if side_to_move == Color::White {
+        (params.wtime, params.winc.unwrap_or(0))
     } else {
-        (go.btime, go.binc.unwrap_or(0))
+        (params.btime, params.binc.unwrap_or(0))
     };
 
-    if let Some(movetime) = go.movetime {
-        let budget = movetime.saturating_sub(overhead_ms).max(1);
-        limits.soft = Some(Duration::from_millis(budget));
-        limits.hard = Some(Duration::from_millis(budget));
-    } else if let Some(time) = time {
-        let available = time.saturating_sub(overhead_ms).max(1);
-        let moves_to_go = go.movestogo.unwrap_or(30).clamp(1, 50);
-        let optimum = (available / moves_to_go + increment * 3 / 4)
-            .min(available * 3 / 4)
+    if let Some(move_time_ms) = params.movetime {
+        let budget_ms = move_time_ms.saturating_sub(overhead_ms).max(1);
+        limits.soft = Some(Duration::from_millis(budget_ms));
+        limits.hard = Some(Duration::from_millis(budget_ms));
+    } else if let Some(remaining_time_ms) = clock_time_ms {
+        let available_ms = remaining_time_ms.saturating_sub(overhead_ms).max(1);
+        let moves_to_go = params.movestogo.unwrap_or(30).clamp(1, 50);
+        let optimal_budget_ms = (available_ms / moves_to_go + increment_ms * 3 / 4)
+            .min(available_ms * 3 / 4)
             .max(1);
-        let hard = (optimum * 4).min(available * 7 / 10).max(1);
-        let soft = (optimum * 6 / 10).clamp(1, hard);
-        limits.soft = Some(Duration::from_millis(soft));
-        limits.hard = Some(Duration::from_millis(hard));
+        let hard_budget_ms = (optimal_budget_ms * 4).min(available_ms * 7 / 10).max(1);
+        let soft_budget_ms = (optimal_budget_ms * 6 / 10).clamp(1, hard_budget_ms);
+        limits.soft = Some(Duration::from_millis(soft_budget_ms));
+        limits.hard = Some(Duration::from_millis(hard_budget_ms));
     }
     limits
 }
