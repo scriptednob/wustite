@@ -56,6 +56,10 @@
 //!
 //! The crate is pre-1.0, so public APIs may still change between minor versions.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/scriptednob/wustite/main/assets/logo.png",
+    html_favicon_url = "https://raw.githubusercontent.com/scriptednob/wustite/main/assets/logo.png"
+)]
 #![warn(missing_docs)]
 #![warn(rustdoc::broken_intra_doc_links)]
 
