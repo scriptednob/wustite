@@ -43,3 +43,6 @@ lto = "thin"
 [dependencies]
 shakmaty = { version = "0.28.0", optional = true }
 shakmaty-syzygy = { version = "0.26.0", optional = true }
+
+[build-dependencies]
+winres = "0.1"
