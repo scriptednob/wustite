@@ -1,5 +1,9 @@
 <div align="center">
 
+<p align="center">
+  <img src="assets/logo.png" alt="wustite logo" width="200">
+</p>
+
 # Wustite
 
 [![License: GPL v3](https://shieldcn.dev/github/license/scriptednob/wustite.svg)](LICENSE)
