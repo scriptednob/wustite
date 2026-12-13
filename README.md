@@ -1,3 +1,4 @@
+
 <div align="center">
 
 <p align="center">
@@ -83,7 +84,7 @@ Non-x86-64 targets, ARM included, use magic bitboards and scalar NNUE code. Ther
 
 ## Usage
 
-Wustite has no GUI. Load it into a UCI front end such as [Cute Chess](https://github.com/cutechess/cutechess), [En Croissant](https://encroissant.org), [Arena](http://www.playwitharena.de/) or [lichess-bot](https://github.com/lichess-bot-devs/lichess-bot). You can also run it from a terminal:
+Wustite has no GUI. Load it into a UCI front end such as [Cute Chess](https://github.com/cutechess/cutechess), [En Croissant](https://encroissant.org), [Arena](http://www.playwitharena.de/) or [lichess-bot](https://lichess.org/@/wustite). You can also run it from a terminal:
 
 ```text
 wustite
@@ -156,6 +157,29 @@ Move ordering tries the transposition table move first, then captures split by S
 The evaluation is an incrementally updated `(768 -> 128) x 2 -> 1` network with SCReLU activation, with AVX-512BW, AVX2 and scalar code paths. PeSTO is the fallback. When one side has only a king, a mop-up term takes over if the other side can force mate with what it has. A rook or queen qualifies with any pawns. Two bishops on opposite colours, or a bishop and a knight, qualify only without pawns.
 
 The transposition table is lockless and XOR-verified. It is shared across threads, in 64-byte buckets with four slots each.
+
+## How a move is chosen
+
+The GUI or lichess-bot sends commands over UCI. Wustite parses the position and the clock, then searches in steps of increasing depth until its time budget runs out. Each step probes the transposition table and, when tables are loaded, the Syzygy files. It then orders the moves, prunes the ones it can skip, and ends each line with a quiescence search and an evaluation. The best move found so far is sent back as `bestmove`.
+
+```mermaid
+flowchart TD
+    A["GUI or lichess-bot sends UCI commands"] --> B["Parse position and go command"]
+    B --> C["Set soft and hard time limits"]
+    C --> D["Iterative deepening with aspiration windows"]
+    D --> E["Search node: PVS with Lazy SMP threads sharing one table"]
+    E --> F{"Tablebase hit?"}
+    F -->|"exact score"| K["Return score"]
+    F -->|"no"| G["Transposition table lookup"]
+    G --> H["Order moves: table move, SEE captures, killers, history"]
+    H --> I["Prune and reduce: null move, reverse futility, LMR, singular extensions"]
+    I --> J["Quiescence search at the leaves"]
+    J --> L["Evaluate: NNUE, PeSTO fallback, mop-up for bare kings"]
+    L --> K
+    K --> M{"Time left for another depth?"}
+    M -->|"yes"| D
+    M -->|"no"| N["Send bestmove to the GUI"]
+```
 
 ## Training and tools
 
