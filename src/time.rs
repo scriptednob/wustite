@@ -19,12 +19,12 @@
 //! ```text
 //! moves_to_go = movestogo (default 30), clamped to 1..=50
 //! optimum     = min(available / moves_to_go + 3/4 * increment, 3/4 * available)
-//! hard        = min(4 * optimum, 7/10 * available)
+//! hard        = min(2 * optimum, 7/10 * available)
 //! soft        = 6/10 * optimum, clamped to 1..=hard
 //! ```
 //!
-//! Letting `hard` reach up to 4x the optimum gives an unfinished iteration room
-//! to recover from a fail-low while capping any single move at 70% of the clock.
+//! Letting `hard` reach up to 2x the optimum gives an unfinished iteration room
+//! to continue while capping any single move at 70% of the remaining clock.
 //! `movetime` sets both limits to the budget after overhead, with a 1 ms floor.
 //!
 //! # Examples
@@ -44,6 +44,8 @@ use std::time::{Duration, Instant};
 
 use crate::search::{MAX_PLY, SearchLimits};
 use crate::types::Color;
+
+const HARD_BUDGET_MULTIPLIER: u64 = 2;
 
 /// Parsed arguments from a UCI `go` command. Unspecified fields stay `None` or `false`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -167,7 +169,9 @@ pub fn build_limits(
         let optimal_budget_ms = (available_ms / moves_to_go + increment_ms * 3 / 4)
             .min(available_ms * 3 / 4)
             .max(1);
-        let hard_budget_ms = (optimal_budget_ms * 4).min(available_ms * 7 / 10).max(1);
+        let hard_budget_ms = (optimal_budget_ms * HARD_BUDGET_MULTIPLIER)
+            .min(available_ms * 7 / 10)
+            .max(1);
         let soft_budget_ms = (optimal_budget_ms * 6 / 10).clamp(1, hard_budget_ms);
         limits.soft = Some(Duration::from_millis(soft_budget_ms));
         limits.hard = Some(Duration::from_millis(hard_budget_ms));
