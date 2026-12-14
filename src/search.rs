@@ -43,6 +43,9 @@ pub const MATE_IN_MAX: i32 = MATE - MAX_PLY as i32;
 const NO_EVAL: i32 = 32_001;
 /// Capacity of the per-thread repetition hash stack.
 const HIST_CAP: usize = 512;
+/// Centipawns a draw scores against the side that is ahead. Stops the engine
+/// accepting a repetition or 50-move draw when it could keep playing for a win.
+const CONTEMPT: i32 = 10;
 /// Gravity saturation limit for history tables.
 const HISTORY_MAX: i32 = 16_384;
 /// Stack size given to Lazy SMP helper threads.
@@ -756,6 +759,14 @@ impl<'a> Searcher<'a> {
         }
     }
 
+    // Keep a winning side from treating repetition or the move-count rule as a free draw.
+    fn draw_score(&self, pos: &Position, ply: usize) -> i32 {
+        if pos.insufficient_material() || self.evaluate(pos, ply) <= 0 {
+            return 0;
+        }
+        -CONTEMPT
+    }
+
     /// Check insufficient material, 50-move rule (excluding checkmate), and repetition (2-fold inside tree, 3-fold across root).
     fn is_draw(&self, pos: &Position, ply: usize) -> bool {
         debug_assert!(self.hist_len > 0 && self.hist_len <= HIST_CAP);
@@ -962,7 +973,7 @@ impl<'a> Searcher<'a> {
         let is_root = ply == 0;
         if !is_root {
             if self.is_draw(pos, ply) {
-                return 0;
+                return self.draw_score(pos, ply);
             }
             if ply >= MAX_PLY - 1 {
                 return if in_check { 0 } else { self.evaluate(pos, ply) };
@@ -1426,7 +1437,7 @@ impl<'a> Searcher<'a> {
             self.seldepth = ply;
         }
         if self.is_draw(pos, ply) {
-            return 0;
+            return self.draw_score(pos, ply);
         }
         let in_check = pos.in_check();
         if ply >= MAX_PLY - 1 {
