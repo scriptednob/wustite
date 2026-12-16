@@ -28,7 +28,6 @@ use std::io::{self, BufRead};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
-use std::time::Instant;
 
 use crate::bench;
 use crate::board::Position;
@@ -37,7 +36,7 @@ use crate::movegen::parse_move;
 use crate::nnue;
 use crate::perft::divide;
 use crate::search::{Heuristics, Params, SharedState, think};
-use crate::time::{GoParams, build_limits};
+use crate::time::{GoParams, Instant, build_limits};
 use crate::tt::TranspositionTable;
 
 /// Search worker stack size (needed for the searcher's large fixed-size ply arrays).

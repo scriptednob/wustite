@@ -40,7 +40,12 @@
 //! assert!(!go.infinite);
 //! ```
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+pub use web_time::Instant;
 
 use crate::search::{MAX_PLY, SearchLimits};
 use crate::types::Color;

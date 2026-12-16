@@ -21,10 +21,9 @@
 //! println!("{} nodes in {:.2}s", report.nodes, report.seconds);
 //! ```
 
-use std::time::Instant;
-
 use crate::board::Position;
 use crate::search::{Heuristics, Params, SearchLimits, SharedState, think};
+use crate::time::Instant;
 use crate::tt::TranspositionTable;
 
 /// Mix of opening, middlegame, and endgame FENs searched by [`run`].

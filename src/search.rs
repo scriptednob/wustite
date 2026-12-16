@@ -20,13 +20,14 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::board::Position;
 use crate::eval::{bare_king_eval, evaluate as classical_evaluate};
 use crate::movegen::{GEN_ALL, GEN_TACTICAL, MAX_MOVES, MoveList, generate, legal_moves};
 use crate::nnue::{self, Accumulator, Network};
 use crate::see::{SEE_VALUE, see_ge};
+use crate::time::Instant;
 use crate::tt::{Bound, TranspositionTable};
 use crate::types::{Color, Move, PieceType};
 
